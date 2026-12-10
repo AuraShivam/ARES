@@ -44,11 +44,6 @@ jobs:
       DJANGO_DEBUG: "true"
       DJANGO_SECRET_KEY: ci-only-not-a-deployment-secret
       DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1,api,testserver
-      POSTGRES_DB: ares_ci
-      POSTGRES_USER: ares_ci
-      POSTGRES_PASSWORD: ares-ci-test-only
-      POSTGRES_HOST: 127.0.0.1
-      POSTGRES_PORT: "5432"
       ARES_REDIS_URL: redis://127.0.0.1:6379/0
       ARES_E2E_USERNAME: ares-ci
       ARES_E2E_PASSWORD: ci-only-ares-${{ github.run_id }}-test!
@@ -72,12 +67,24 @@ jobs:
           python manage.py check
           python manage.py makemigrations --check --dry-run
         working-directory: backend
+        env:
+          POSTGRES_DB: ares_ci
+          POSTGRES_USER: ares_ci
+          POSTGRES_PASSWORD: ares-ci-test-only
+          POSTGRES_HOST: 127.0.0.1
+          POSTGRES_PORT: "5432"
 
       - name: Apply migrations and run backend tests
         run: |
           python manage.py migrate --noinput
           python manage.py test supply_chain.tests
         working-directory: backend
+        env:
+          POSTGRES_DB: ares_ci
+          POSTGRES_USER: ares_ci
+          POSTGRES_PASSWORD: ares-ci-test-only
+          POSTGRES_HOST: 127.0.0.1
+          POSTGRES_PORT: "5432"
 
       - name: Audit Python dependencies
         run: |
