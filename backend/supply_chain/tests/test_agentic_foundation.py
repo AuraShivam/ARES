@@ -20,7 +20,7 @@ class AgentDataReadinessApiTests(TestCase):
         response = self.client.get("/api/ai/data-readiness/")
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(response.data["as_of_date"], timezone.localdate().isoformat())
+        self.assertEqual(response.json()["as_of_date"], timezone.localdate().isoformat())
         self.assertIn("shipment_delay_prediction", response.data["capabilities"])
         self.assertEqual(response.data["capabilities"]["agent_runtime"]["status"], "unavailable")
         self.assertIn("data_model_gaps", response.data)

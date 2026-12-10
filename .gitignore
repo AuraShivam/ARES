@@ -18,6 +18,8 @@ secrets/
 compose.production.ca.yaml
 *.log
 .DS_Store
+frontend/playwright-report/
+frontend/test-results/
 .pnpm-store/
 backups/
 *.dump

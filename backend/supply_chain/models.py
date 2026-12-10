@@ -659,8 +659,10 @@ class DigitalTwinSimulation(TimestampedModel):
         settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
         related_name="ares_digital_twin_simulations",
     )
-    scenario = models.JSONField(default=dict)
-    result = models.JSONField(default=dict)
+    # Keep blank=True aligned with the original migration so existing
+    # simulation records and admin/form validation retain their behavior.
+    scenario = models.JSONField(default=dict, blank=True)
+    result = models.JSONField(default=dict, blank=True)
 
     class Meta:
         ordering = ["-created_at"]

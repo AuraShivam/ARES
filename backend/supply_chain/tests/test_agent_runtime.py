@@ -174,7 +174,7 @@ class AgentRuntimeApiTests(TestCase):
     )
     def test_idempotent_replay_does_not_call_provider_twice(self):
         fake = FakeResponsesProvider()
-        body = {"agent_id": "coordinator", "question": "Summarize recorded ARES data readiness."}
+        body = {"agent_id": "inventory_intelligence", "question": "Summarize recorded ARES data readiness."}
         with patch("supply_chain.agents.runtime.get_provider", return_value=fake):
             first = self.client.post("/api/ai/executions/", body, format="json", HTTP_IDEMPOTENCY_KEY="agent-replay-001")
             replay = self.client.post("/api/ai/executions/", body, format="json", HTTP_IDEMPOTENCY_KEY="agent-replay-001")

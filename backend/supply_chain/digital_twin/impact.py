@@ -422,7 +422,7 @@ def analyze_disruption_impact(disruption_id):
             labels = [nodes.get(part, {}).get("name", part) if ":" in part else part for part in path]
             root = path[0]
             evidence = {
-                "reason": "Connected to an exposed or explicitly linked entity through stored supply-chain relationships: " + " → ".join(labels) + ".",
+                "reason": "Connected to an exposed or explicitly linked entity through a recorded dependency path in ARES supply-chain relationships: " + " → ".join(labels) + ". This relationship does not confirm operational impact.",
                 "basis": "recorded_dependency_path", "path": path, "path_labels": labels,
                 "root_entity_id": root,
             }

@@ -352,7 +352,11 @@ def _run_provider(
             )
             return {
                 "result": result,
-                "input_references": references,
+                # Use the contract-normalized representation everywhere. In
+                # particular, DateTimeField may normalize equivalent offsets
+                # (for example +00:00 to Z); coordinators must compare against
+                # the exact references shown in specialist reports.
+                "input_references": result["input_references"],
                 "tool_call_count": tool_call_count,
                 "attempt_count": attempts,
                 "input_tokens": input_tokens or None,
