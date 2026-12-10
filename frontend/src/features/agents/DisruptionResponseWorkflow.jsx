@@ -44,6 +44,23 @@ export default function DisruptionResponseWorkflow({ disruptions, assessments, o
   }, [])
 
   useEffect(() => {
+    if (!execution || !['queued', 'running'].includes(execution.status)) return undefined
+    let active = true
+    const poll = async () => {
+      try {
+        const latest = await request(`/ai/executions/${execution.id}/`)
+        if (!active) return
+        setExecution(latest)
+        setHistory((current) => [latest, ...current.filter((item) => item.id !== latest.id)].slice(0, 50))
+      } catch (requestError) {
+        if (active) setError(`Could not refresh workflow status: ${requestError.message}`)
+      }
+    }
+    const timer = window.setInterval(poll, 1800)
+    return () => { active = false; window.clearInterval(timer) }
+  }, [execution?.id, execution?.status, execution?.cancel_requested_at])
+
+  useEffect(() => {
     if (!assessedDisruptions.some((item) => item.id === selectedDisruption)) {
       setSelectedDisruption(assessedDisruptions[0]?.id || '')
     }
@@ -87,7 +104,7 @@ export default function DisruptionResponseWorkflow({ disruptions, assessments, o
     setNotice('')
     try {
       const idempotencyKey = `ares-wf-${window.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`}`
-      const payload = await request('/ai/disruption-workflows/', {
+      const payload = await request('/ai/disruption-workflows/queue/', {
         method: 'POST',
         headers: { 'Idempotency-Key': idempotencyKey },
         body: JSON.stringify({ disruption_id: selectedDisruption, assessment_snapshot_id: assessmentId }),
@@ -95,11 +112,11 @@ export default function DisruptionResponseWorkflow({ disruptions, assessments, o
       setExecution(payload.execution)
       setRecommendationIndex(0)
       setHistory((current) => [payload.execution, ...current.filter((item) => item.id !== payload.execution.id)].slice(0, 50))
-      setNotice(payload.execution.status === 'succeeded'
-        ? 'Analysis complete. Review the evidence and select a recommendation before creating a draft plan.'
-        : payload.execution.status === 'running'
-          ? 'The workflow is still running. Its status is saved in recent workflows.'
-          : 'The workflow did not complete. Review its status and error details below.')
+      setNotice(payload.execution.status === 'queued'
+        ? 'The response analysis is saved to the worker queue. Its status and stage results will refresh automatically.'
+        : payload.execution.status === 'succeeded'
+          ? 'Analysis complete. Review the evidence and select a recommendation before creating a draft plan.'
+          : `The workflow status is ${humanize(payload.execution.status)}.`)
     } catch (requestError) {
       const failedExecution = requestError.payload?.execution
       if (failedExecution) {
@@ -110,6 +127,16 @@ export default function DisruptionResponseWorkflow({ disruptions, assessments, o
     } finally {
       setBusy(false)
     }
+  }
+
+  async function cancelWorkflow() {
+    if (!execution) return
+    try {
+      const latest = await request(`/ai/executions/${execution.id}/cancel/`, { method: 'POST' })
+      setExecution(latest)
+      setHistory((current) => [latest, ...current.filter((item) => item.id !== latest.id)].slice(0, 50))
+      setNotice(latest.status === 'cancelled' ? 'Queued workflow cancelled.' : 'Cancellation requested; the current provider call will stop at a safe checkpoint.')
+    } catch (requestError) { setError(requestError.message) }
   }
 
   async function createDraft(event) {
@@ -167,7 +194,7 @@ export default function DisruptionResponseWorkflow({ disruptions, assessments, o
             </select>
           </label>
           <button className="primary-button" type="submit" disabled={busy || runtime?.runtime?.status !== 'configured' || !selectedDisruption || !assessmentId}>
-            {busy && !execution ? 'Coordinating…' : 'Run response analysis'}
+            {busy ? 'Queueing…' : 'Queue response analysis'}
           </button>
         </form>
         {!assessedDisruptions.length && <p className="risk-data-note">Run an ARES risk assessment for a disruption before starting a response workflow.</p>}
@@ -180,10 +207,12 @@ export default function DisruptionResponseWorkflow({ disruptions, assessments, o
         </div>}
 
         {execution && <div className="workflow-result">
-          <div className="workflow-result-heading"><div><strong>{execution.workflow_disruption_title || 'Disruption response workflow'}</strong><small>Assessment score {execution.workflow_assessment_risk_score ?? '—'} · {formatDate(execution.completed_at || execution.started_at, true)}</small></div><StatusBadge value={execution.status} /></div>
-          {execution.status !== 'succeeded'
+          <div className="workflow-result-heading"><div><strong>{execution.workflow_disruption_title || 'Disruption response workflow'}</strong><small>Assessment score {execution.workflow_assessment_risk_score ?? '—'} · {formatDate(execution.completed_at || execution.started_at || execution.queued_at, true)}</small></div><StatusBadge value={execution.status} /></div>
+          {['queued', 'running'].includes(execution.status) && <div className="workflow-review-actions"><p className="risk-data-note">{execution.cancel_requested_at ? 'Cancellation requested. The worker will stop at its next safe checkpoint.' : execution.status === 'queued' ? 'Waiting for an agent worker to claim this saved workflow.' : 'Specialists are processing the disruption evidence. This view refreshes automatically.'}</p>{!execution.cancel_requested_at && <button type="button" className="secondary-button" onClick={cancelWorkflow}>Cancel workflow</button>}</div>}
+          {!['succeeded', 'partial', 'queued', 'running'].includes(execution.status)
             ? <p className="risk-data-note">{execution.error_message || 'This workflow did not complete successfully.'}</p>
-            : <>
+            : ['succeeded', 'partial'].includes(execution.status) ? <>
+              {execution.status === 'partial' && <div className="form-error" role="status">Some specialist stages did not complete. Available findings are shown, but a partial workflow cannot be handed off to response planning.</div>}
               {execution.result?.findings?.length > 0 && <div className="workflow-findings"><strong>Evidence-backed findings</strong>{execution.result.findings.map((finding, index) => <article key={`${finding.code}-${index}`}><StatusBadge value={finding.severity} /><div><strong>{finding.title}</strong><p>{finding.summary}</p></div></article>)}</div>}
               {recommendations.length > 0
                 ? <div className="workflow-recommendation">
@@ -195,7 +224,9 @@ export default function DisruptionResponseWorkflow({ disruptions, assessments, o
                     <div className="workflow-evidence-list"><strong>Verified evidence references</strong><ul>{(selectedRecommendation.evidence_references || []).map((reference, index) => <li key={`${reference.reference_type}-${reference.reference_id}-${index}`}><span>{humanize(reference.reference_type)}</span><code>{reference.reference_id}</code>{reference.source_name && <small>{reference.source_name}</small>}</li>)}</ul></div>
                     {existingPlan
                       ? <div className="workflow-handoff-complete"><StatusBadge value={existingPlan.status} /><span>Draft plan already exists for this recommendation.</span><button type="button" className="secondary-button" onClick={() => onOpenResponsePlan(existingPlan.id)}>Open response plan</button></div>
-                      : <form className="workflow-handoff-form" onSubmit={createDraft}>
+                      : execution.status !== 'succeeded'
+                        ? <div className="risk-data-note">Complete specialist results are required before creating a response-plan draft.</div>
+                        : <form className="workflow-handoff-form" onSubmit={createDraft}>
                         <strong>Prepare an approval draft</strong>
                         <div className="workflow-handoff-fields">
                           <label className="form-field"><span className="field-label">Plan title</span><input required maxLength={180} value={draft.plan_title} onChange={(event) => setDraft((current) => ({ ...current, plan_title: event.target.value }))} /></label>
@@ -211,7 +242,7 @@ export default function DisruptionResponseWorkflow({ disruptions, assessments, o
                 </div>
                 : <div className="risk-empty">The coordinator returned no actionable recommendations. Review the findings and uncertainty above.</div>}
               {execution.result?.assumptions?.length > 0 && <details className="workflow-assumptions"><summary>Assumptions and data gaps</summary><ul>{execution.result.assumptions.map((item, index) => <li key={`${index}-${item}`}>{item}</li>)}</ul>{execution.result.uncertainty && <p>{execution.result.uncertainty}</p>}</details>}
-            </>}
+            </> : null}
         </div>}
       </>}
   </section>

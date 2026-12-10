@@ -5,9 +5,10 @@ from supply_chain.import_views import import_commit, import_detail, import_previ
 from supply_chain.auth_views import current_user, login, logout
 from supply_chain.feed_views import feed_status
 from supply_chain.agents.api import (
-    agent_execution_detail, agent_executions, agent_status, agent_tools,
+    agent_execution_detail, agent_execution_queue, agent_executions,
+    agent_status, agent_tools, cancel_agent_execution_api,
     data_readiness as agent_data_readiness, disruption_workflow_handoff,
-    disruption_workflows,
+    disruption_workflow_queue, disruption_workflows,
 )
 from supply_chain.digital_twin import api as digital_twin_api
 from supply_chain.predictive_evaluation_api import predictive_evaluation_detail, predictive_evaluations
@@ -65,8 +66,11 @@ urlpatterns = [
     path("api/ai/data-readiness/", agent_data_readiness, name="ai-data-readiness"),
     path("api/ai/tools/", agent_tools, name="ai-tools"),
     path("api/ai/executions/", agent_executions, name="ai-executions"),
+    path("api/ai/executions/queue/", agent_execution_queue, name="ai-execution-queue"),
     path("api/ai/executions/<uuid:execution_id>/", agent_execution_detail, name="ai-execution-detail"),
+    path("api/ai/executions/<uuid:execution_id>/cancel/", cancel_agent_execution_api, name="ai-execution-cancel"),
     path("api/ai/disruption-workflows/", disruption_workflows, name="ai-disruption-workflows"),
+    path("api/ai/disruption-workflows/queue/", disruption_workflow_queue, name="ai-disruption-workflow-queue"),
     path("api/ai/disruption-workflows/<uuid:execution_id>/handoff/", disruption_workflow_handoff, name="ai-disruption-workflow-handoff"),
     path("api/map/data/", map_data, name="map-data"),
     path("api/digital-twin/graph/", digital_twin_api.graph_snapshot, name="digital-twin-graph"),

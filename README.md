@@ -19,7 +19,7 @@ ARES is a standalone project. It does not require SAP or a direct connection to 
 - **Coordinates disruption work:** users create response plans and assign action items. Plans move through draft, approval, execution, and completion states; approver decisions and changes are audited. Email delivery and live webhook execution require explicit configuration and approval.
 - **Ingests external hazard alerts:** a scheduled GDACS connector imports recent global disaster alerts and reports feed freshness. GDACS reports hazards; it does not confirm that an ARES supplier, route, or facility is affected.
 - **Tracks changes and refreshes the dashboard:** direct API changes are audited. Authenticated WebSocket events tell the browser to refresh its data; 30-second polling is the fallback.
-- **Runs optional AI-assisted analysis:** the AI Control Center shows measured data readiness and lets users launch authenticated, bounded specialists through role-limited read-only tools. A coordinator can combine selected specialist reports into an evidence-checked summary for a disruption and exact risk assessment. A human can hand a selected recommendation into an audited response-plan draft, which still follows the existing approver workflow. The provider is disabled by default; explicit configuration is required before questions and selected records can be sent externally.
+- **Runs optional AI-assisted analysis:** the AI Control Center shows measured data readiness and queues authenticated, bounded specialist workflows through role-limited read-only tools. PostgreSQL persists execution status, retry state, history, and specialist steps; independent specialists run in parallel, while procurement waits for supplier and inventory results. Operators can cancel queued jobs or request safe cancellation of running work. A human can hand a completed recommendation into an audited response-plan draft. The provider is disabled by default; explicit configuration is required before questions and selected records can be sent externally.
 
 ## How it works
 
@@ -28,7 +28,7 @@ User → React dashboard → authenticated Django REST API → PostgreSQL
                                 ↕
               Redis live events + change sequence ledger
                                 ↑
-       GDACS, change-retry, and notification workers
+    GDACS, change-retry, notification, and agent workers
 ```
 
 The browser loads current records through the API. The backend validates requests, applies workflow rules, and stores records in PostgreSQL. Inventory receipts, issues, and adjustments update the on-hand balance and record the movement in one transaction. Historical movement CSV imports preserve the event date without changing today's balance. They can therefore provide input to demand forecasting without corrupting the current inventory total.

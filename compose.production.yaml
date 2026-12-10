@@ -35,6 +35,16 @@ services:
       start_period: 40s
     stop_grace_period: 30s
 
+  agent-worker:
+    <<: *backend-image
+    command: ["python", "manage.py", "run_agent_worker", "--interval-seconds", "2"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    networks: [app]
+    stop_grace_period: 75s
+
   gdacs-worker:
     <<: *backend-image
     command: ["python", "manage.py", "sync_gdacs_alerts", "--watch"]

@@ -893,10 +893,12 @@ class AgentExecution(TimestampedModel):
         ("coordinator", "Coordinator"),
     ]
     STATUSES = [
+        ("queued", "Queued"),
         ("running", "Running"),
         ("succeeded", "Succeeded"),
         ("partial", "Partial"),
         ("failed", "Failed"),
+        ("cancelled", "Cancelled"),
     ]
 
     requested_by = models.ForeignKey(
@@ -920,6 +922,7 @@ class AgentExecution(TimestampedModel):
     idempotency_key = models.CharField(max_length=128)
     request_hash = models.CharField(max_length=64)
     status = models.CharField(max_length=12, choices=STATUSES, default="running")
+    request_payload = models.JSONField(default=dict, blank=True)
     input_references = models.JSONField(default=list, blank=True)
     result = models.JSONField(default=dict, blank=True)
     provider = models.CharField(max_length=40, blank=True)
@@ -931,7 +934,13 @@ class AgentExecution(TimestampedModel):
     output_tokens = models.PositiveIntegerField(null=True, blank=True)
     error_code = models.CharField(max_length=80, blank=True)
     error_message = models.CharField(max_length=500, blank=True)
-    started_at = models.DateTimeField(default=timezone.now)
+    queued_at = models.DateTimeField(null=True, blank=True)
+    started_at = models.DateTimeField(default=timezone.now, null=True, blank=True)
+    heartbeat_at = models.DateTimeField(null=True, blank=True)
+    next_retry_at = models.DateTimeField(null=True, blank=True)
+    cancel_requested_at = models.DateTimeField(null=True, blank=True)
+    retry_count = models.PositiveSmallIntegerField(default=0)
+    queue_wait_ms = models.PositiveIntegerField(null=True, blank=True)
     completed_at = models.DateTimeField(null=True, blank=True)
     duration_ms = models.PositiveIntegerField(null=True, blank=True)
 
@@ -945,6 +954,7 @@ class AgentExecution(TimestampedModel):
             models.Index(fields=["requested_by", "created_at"], name="agent_exec_user_date_idx"),
             models.Index(fields=["agent_id", "status"], name="agent_exec_type_status_idx"),
             models.Index(fields=["workflow_disruption", "created_at"], name="agent_wf_disrupt_date_idx"),
+            models.Index(fields=["status", "next_retry_at", "created_at"], name="agent_exec_queue_idx"),
         ]
         constraints += [models.CheckConstraint(
             condition=(
@@ -955,11 +965,26 @@ class AgentExecution(TimestampedModel):
         )]
 
 
+class AgentWorkerHeartbeat(TimestampedModel):
+    """Liveness record for a database-queue agent worker process."""
+
+    worker_id = models.CharField(max_length=120, unique=True)
+    started_at = models.DateTimeField(default=timezone.now)
+    heartbeat_at = models.DateTimeField(default=timezone.now, db_index=True)
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["worker_id"]
+
+
 class AgentExecutionStep(TimestampedModel):
     """Auditable specialist or coordinator stage within one agent execution."""
 
     KINDS = [("specialist", "Specialist analysis"), ("coordination", "Coordinator synthesis")]
-    STATUSES = [("running", "Running"), ("succeeded", "Succeeded"), ("failed", "Failed")]
+    STATUSES = [
+        ("running", "Running"), ("succeeded", "Succeeded"),
+        ("failed", "Failed"), ("skipped", "Skipped"), ("cancelled", "Cancelled"),
+    ]
 
     execution = models.ForeignKey(AgentExecution, on_delete=models.CASCADE, related_name="steps")
     sequence = models.PositiveSmallIntegerField()

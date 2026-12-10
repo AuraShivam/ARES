@@ -48,13 +48,17 @@ function EvidenceList({ references = [] }) {
   return <ul className="intelligence-reference-list">{references.map((reference, index) => <li key={`${reference.reference_type}-${reference.reference_id}-${index}`}>{displayReference(reference)}</li>)}</ul>
 }
 
-function ExecutionResult({ execution }) {
+function ExecutionResult({ execution, onCancel }) {
   if (!execution) return <div className="intelligence-empty"><strong>Choose a saved run</strong><span>Agent findings, citations, and specialist stages will appear here.</span></div>
   const result = execution.result || {}
+  const isActive = ['queued', 'running'].includes(execution.status)
   return <section className="intelligence-result">
-    <div className="intelligence-result-heading"><div><strong>{humanize(execution.agent_id)} run</strong><small>{formatDate(execution.created_at || execution.started_at, true)} · {execution.duration_ms ?? '—'} ms · {execution.tool_call_count ?? 0} read calls</small></div><StatusBadge value={execution.status} /></div>
+    <div className="intelligence-result-heading"><div><strong>{humanize(execution.agent_id)} run</strong><small>{formatDate(execution.created_at || execution.started_at, true)} · {execution.duration_ms ?? '—'} ms · {execution.tool_call_count ?? 0} read calls · {execution.retry_count ?? 0} retries</small></div><StatusBadge value={execution.status} /></div>
+    {isActive && <div className="workflow-notice" role="status">{execution.cancel_requested_at ? 'Cancellation requested. The active provider call will stop at its next safe checkpoint.' : execution.status === 'queued' ? 'Saved in the PostgreSQL worker queue. This panel refreshes automatically.' : 'Agent workflow is running. Specialist results are saved as each stage completes.'}{execution.queue_wait_ms != null && ` Queue wait: ${execution.queue_wait_ms} ms.`}</div>}
+    {isActive && !execution.cancel_requested_at && <button type="button" className="secondary-button" onClick={() => onCancel(execution.id)}>Cancel execution</button>}
     {execution.error_message && <div className="form-error" role="alert">{execution.error_message}</div>}
-    {execution.status === 'succeeded' && <>
+    {['succeeded', 'partial'].includes(execution.status) && <>
+      {execution.status === 'partial' && <div className="form-error" role="status">Some specialist stages did not complete. Review the available results and stage errors before acting.</div>}
       {result.findings?.length > 0 && <div className="intelligence-results-block"><strong>Findings</strong>{result.findings.map((finding, index) => <article className="intelligence-finding" key={`${finding.code}-${index}`}><StatusBadge value={finding.severity} /><div><b>{finding.title}</b><p>{finding.summary}</p><EvidenceList references={finding.evidence_references} /></div></article>)}</div>}
       {result.recommendations?.length > 0 && <div className="intelligence-results-block"><strong>Recommendations · human approval required</strong>{result.recommendations.map((recommendation, index) => <article className="intelligence-recommendation" key={`${recommendation.action}-${index}`}><div><span className="eyebrow">{humanize(recommendation.action)}</span><b>{recommendation.title}</b><p>{recommendation.summary}</p></div><EvidenceList references={recommendation.evidence_references} /></article>)}</div>}
       {result.assumptions?.length > 0 && <details className="intelligence-assumptions"><summary>Assumptions and uncertainty</summary><ul>{result.assumptions.map((item) => <li key={item}>{item}</li>)}</ul>{result.uncertainty && <p>{result.uncertainty}</p>}</details>}
@@ -64,7 +68,7 @@ function ExecutionResult({ execution }) {
   </section>
 }
 
-function AgentConsole({ status, history, selected, onSelect, onRun, busy, error, notice }) {
+function AgentConsole({ status, history, selected, onSelect, onRun, onCancel, busy, error, notice }) {
   const [agentId, setAgentId] = useState('coordinator')
   const [question, setQuestion] = useState('Assess the current supply-chain risks in ARES. Summarize the highest-priority evidence-backed findings, data gaps, and practical options for a human to review.')
   const [specialists, setSpecialists] = useState(INITIAL_SPECIALISTS)
@@ -96,22 +100,23 @@ function AgentConsole({ status, history, selected, onSelect, onRun, busy, error,
           ? `External processing is enabled for ${status.runtime.provider} · ${status.runtime.model}. The question and selected ARES evidence will be sent to that provider.`
           : 'The provider is unavailable or disabled. Configure it locally and explicitly enable external processing before running agents. No provider credentials are shown here.'}
       </div>
+      {status?.worker_queue?.active_workers === 0 && <div className="risk-data-note">No agent worker is reporting as active. Queue submissions will remain saved until `run_agent_worker` is running.</div>}
       {error && <div className="form-error" role="alert">{error}</div>}
       {notice && <div className="workflow-notice" role="status">{notice}</div>}
       <form className="intelligence-agent-form" onSubmit={submit}>
         <label className="form-field"><span className="field-label">Agent role</span><select value={agentId} onChange={(event) => setAgentId(event.target.value)}>{roles}</select></label>
         {agentId === 'coordinator' && <fieldset className="intelligence-specialists"><legend>Specialists · up to {specialistLimit}</legend>{SPECIALISTS.map(([id, title]) => <label key={id}><input type="checkbox" checked={specialists.includes(id)} onChange={() => toggleSpecialist(id)} disabled={!specialists.includes(id) && specialists.length >= specialistLimit} /><span>{title}</span></label>)}</fieldset>}
         <label className="form-field"><span className="field-label">Question or analysis request</span><textarea required maxLength={1200} rows="4" value={question} onChange={(event) => setQuestion(event.target.value)} placeholder="Ask about recorded supply-chain evidence and include any relevant ARES record identifiers." /></label>
-        <div className="intelligence-form-footer"><small>Up to {limits.max_tool_calls ?? 4} read calls per specialist · {limits.timeout_seconds ?? 30}s timeout · 5 starts per hour</small><button className="primary-button" type="submit" disabled={!providerReady || busy || !question.trim() || (agentId === 'coordinator' && !specialists.length)}>{busy ? 'Running analysis…' : 'Run agent analysis'}</button></div>
+        <div className="intelligence-form-footer"><small>Up to {limits.max_tool_calls ?? 4} read calls per specialist · {limits.max_parallel_specialists ?? 3} specialists in parallel · {limits.timeout_seconds ?? 30}s timeout · up to {limits.max_execution_retries ?? 2} retries</small><button className="primary-button" type="submit" disabled={!providerReady || busy || !question.trim() || (agentId === 'coordinator' && !specialists.length)}>{busy ? 'Queueing analysis…' : 'Queue agent analysis'}</button></div>
       </form>
       <details className="intelligence-tools"><summary>Available read-only tools ({status?.configured_tool_count ?? 0})</summary><p>{status?.tool_access === 'read_only' ? 'Tools never write operational records.' : 'Tool availability could not be confirmed.'}</p><ul>{(status?.supported_agent_roles || []).map((role) => <li key={role}>{humanize(role)}</li>)}</ul></details>
     </section>
     <section className="panel intelligence-history-panel">
       <div className="panel-heading"><div><p className="eyebrow">AUDITABLE RUN HISTORY</p><h2>Recent analyses</h2><p>Only runs requested by this account appear here.</p></div></div>
       {history.length
-        ? <div className="intelligence-run-list">{history.slice(0, 12).map((item) => <button type="button" key={item.id} className={selected?.id === item.id ? 'intelligence-run is-selected' : 'intelligence-run'} onClick={() => onSelect(item)}><span><b>{humanize(item.agent_id)}</b><small>{formatDate(item.created_at, true)} · {item.tool_call_count ?? 0} reads</small></span><StatusBadge value={item.status} /></button>)}</div>
+        ? <div className="intelligence-run-list">{history.slice(0, 12).map((item) => <button type="button" key={item.id} className={selected?.id === item.id ? 'intelligence-run is-selected' : 'intelligence-run'} onClick={() => onSelect(item)}><span><b>{humanize(item.agent_id)}</b><small>{formatDate(item.created_at, true)} · {item.tool_call_count ?? 0} reads · {item.retry_count ?? 0} retries</small></span><StatusBadge value={item.status} /></button>)}</div>
         : <div className="intelligence-empty"><strong>No agent analyses yet</strong><span>Runs will be saved with their model, evidence, and stage results.</span></div>}
-      <ExecutionResult execution={selected} />
+      <ExecutionResult execution={selected} onCancel={onCancel} />
     </section>
   </div>
 }
@@ -219,17 +224,34 @@ export default function IntelligenceCenterPage() {
 
   useEffect(() => { load() }, [])
 
+  useEffect(() => {
+    if (!selectedExecution || !['queued', 'running'].includes(selectedExecution.status)) return undefined
+    let active = true
+    const poll = async () => {
+      try {
+        const latest = await request(`/ai/executions/${selectedExecution.id}/`)
+        if (!active) return
+        setSelectedExecution(latest)
+        setHistory((current) => [latest, ...current.filter((item) => item.id !== latest.id)].slice(0, 50))
+      } catch (error) {
+        if (active) setAgentError(`Could not refresh agent status: ${error.message}`)
+      }
+    }
+    const timer = window.setInterval(poll, 1800)
+    return () => { active = false; window.clearInterval(timer) }
+  }, [selectedExecution?.id, selectedExecution?.status, selectedExecution?.cancel_requested_at])
+
   async function runAgent({ agentId, question, specialists }) {
     setAgentBusy(true); setAgentError(''); setAgentNotice('')
     try {
       const headers = { 'Idempotency-Key': `ares-center-${window.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`}` }
       const body = { agent_id: agentId, question }
       if (specialists) body.specialists = specialists
-      const response = await request('/ai/executions/', { method: 'POST', headers, body: JSON.stringify(body) })
+      const response = await request('/ai/executions/queue/', { method: 'POST', headers, body: JSON.stringify(body) })
       const execution = response.execution
       setSelectedExecution(execution)
       setHistory((current) => [execution, ...current.filter((item) => item.id !== execution.id)].slice(0, 50))
-      setAgentNotice(execution.status === 'succeeded' ? 'Analysis finished. Review its evidence and assumptions before acting.' : `Run status: ${humanize(execution.status)}.`)
+      setAgentNotice(execution.status === 'queued' ? 'Analysis was saved to the agent queue. This page will update as it runs.' : `Run status: ${humanize(execution.status)}.`)
     } catch (error) {
       const failed = error.payload?.execution
       if (failed) {
@@ -238,6 +260,15 @@ export default function IntelligenceCenterPage() {
       }
       setAgentError(error.message)
     } finally { setAgentBusy(false) }
+  }
+
+  async function cancelAgent(executionId) {
+    try {
+      const updated = await request(`/ai/executions/${executionId}/cancel/`, { method: 'POST' })
+      setSelectedExecution(updated)
+      setHistory((current) => [updated, ...current.filter((item) => item.id !== updated.id)].slice(0, 50))
+      setAgentNotice(updated.status === 'cancelled' ? 'Queued execution cancelled.' : 'Cancellation requested; the worker will stop at a safe checkpoint.')
+    } catch (error) { setAgentError(error.message) }
   }
 
   async function runEvaluation({ model, asOfDate }) {
@@ -263,7 +294,7 @@ export default function IntelligenceCenterPage() {
     </div>
     {loading && <div className="risk-empty">Loading agent availability, data coverage, and saved evaluations…</div>}
     {activeTab === 'agents'
-      ? <AgentConsole status={providerStatus} history={history} selected={selectedExecution} onSelect={setSelectedExecution} onRun={runAgent} busy={agentBusy} error={agentError} notice={agentNotice} />
+      ? <AgentConsole status={providerStatus} history={history} selected={selectedExecution} onSelect={setSelectedExecution} onRun={runAgent} onCancel={cancelAgent} busy={agentBusy} error={agentError} notice={agentNotice} />
       : <ModelEvaluationConsole runs={evaluations} selected={selectedEvaluation} onSelect={setSelectedEvaluation} onRun={runEvaluation} busy={evaluationBusy} error={evaluationError} notice={evaluationNotice} />}
     <p className="intelligence-governance-note">All agents are advisory and read-only. Model evaluations do not change production predictions. Recovery scenarios remain isolated from operational records; review them in the Supply Chain Twin.</p>
   </div>

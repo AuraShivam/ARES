@@ -61,7 +61,9 @@ class AgentExecutionReadSerializer(serializers.ModelSerializer):
             "output_tokens", "error_code", "error_message", "started_at",
             "completed_at", "duration_ms", "created_at", "workflow_disruption",
             "workflow_assessment_snapshot", "workflow_disruption_title",
-            "workflow_assessment_risk_score", "handoff_plans",
+            "workflow_assessment_risk_score", "handoff_plans", "queued_at",
+            "heartbeat_at", "next_retry_at", "retry_count", "queue_wait_ms",
+            "cancel_requested_at",
         )
         read_only_fields = fields
 

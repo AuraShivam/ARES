@@ -148,6 +148,45 @@ class OpenAIResponsesProvider:
         self.configuration = configuration
         self._opener = build_opener(_NoRedirect())
 
+    def check_connection(self):
+        """Explicitly validate credentials against the provider's model-list endpoint."""
+        endpoint = f"{self.configuration.base_url}/models"
+        parsed_endpoint = urlsplit(endpoint)
+        endpoint = urlunsplit((parsed_endpoint.scheme, parsed_endpoint.netloc, parsed_endpoint.path, "", ""))
+        request = Request(endpoint, headers={
+            "Authorization": f"Bearer {self.configuration.api_key}",
+            "Accept": "application/json",
+            "User-Agent": "ARES-agent-runtime/1.0",
+        }, method="GET")
+        try:
+            with self._opener.open(request, timeout=min(10, self.configuration.timeout_seconds)) as response:
+                body = response.read(MAX_RESPONSE_BYTES + 1)
+        except HTTPError as exc:
+            if exc.code in {401, 403}:
+                raise ProviderFailure("provider_auth_failed", "The configured provider rejected authentication.") from None
+            if exc.code == 429:
+                raise ProviderFailure("provider_rate_limited", "The configured provider rate limited this health check.", retryable=True) from None
+            if exc.code >= 500:
+                raise ProviderFailure("provider_temporarily_unavailable", "The configured provider is temporarily unavailable.", retryable=True) from None
+            raise ProviderFailure("provider_health_check_failed", "The configured provider rejected its health check.") from None
+        except URLError:
+            raise ProviderFailure("provider_connection_failed", "ARES could not reach the configured provider.", retryable=True) from None
+        except TimeoutError:
+            raise ProviderFailure("provider_timeout", "The configured provider did not respond before the timeout.", retryable=True) from None
+        if len(body) > MAX_RESPONSE_BYTES:
+            raise ProviderFailure("provider_response_too_large", "The configured provider returned an oversized health response.")
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ProviderFailure("provider_invalid_response", "The configured provider returned invalid health-check JSON.") from None
+        if not isinstance(payload, dict):
+            raise ProviderFailure("provider_invalid_response", "The configured provider returned an unexpected health-check response.")
+        models = payload.get("data")
+        model_available = None
+        if isinstance(models, list):
+            model_available = any(isinstance(item, dict) and item.get("id") == self.configuration.model for item in models)
+        return {"reachable": True, "credentials_accepted": True, "configured_model_listed": model_available}
+
     def create_response(self, input_items, tool_definitions, output_schema, timeout_seconds, *, instructions):
         endpoint = f"{self.configuration.base_url}/responses"
         parsed_endpoint = urlsplit(endpoint)

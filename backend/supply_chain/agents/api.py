@@ -1,10 +1,13 @@
 """Authenticated status, execution, and read-only tool endpoints."""
 
 import re
+from datetime import timedelta
 
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Count
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes, throttle_classes
 from rest_framework.exceptions import ValidationError
@@ -14,13 +17,16 @@ from rest_framework.throttling import UserRateThrottle
 
 from ..agentic_data_readiness import build_agent_data_readiness
 from ..models import (
-    AgentExecution, AuditEvent, Disruption, ResponseAction, ResponsePlan,
+    AgentExecution, AgentWorkerHeartbeat, AuditEvent, Disruption, ResponseAction, ResponsePlan,
     RiskAssessmentSnapshot,
 )
 from ..serializers import ResponsePlanSerializer
 from .contracts import SPECIALIST_AGENT_IDS
 from .providers import provider_readiness
-from .runtime import AgentExecutionFailure, execute_agent, governance_metadata
+from .runtime import (
+    AgentExecutionFailure, cancel_agent_execution, enqueue_agent, execute_agent,
+    governance_metadata,
+)
 from .serializers import (
     AgentExecutionReadSerializer, AgentExecutionRequestSerializer,
     DisruptionWorkflowHandoffSerializer, DisruptionWorkflowRequestSerializer,
@@ -48,6 +54,12 @@ def data_readiness(request):
 @permission_classes([IsAuthenticated])
 def agent_status(request):
     configuration = provider_readiness()
+    now = timezone.now()
+    worker_freshness = now - timedelta(seconds=90)
+    active_workers = AgentWorkerHeartbeat.objects.filter(active=True, heartbeat_at__gte=worker_freshness).count()
+    queue_counts = {
+        status_name: count for status_name, count in AgentExecution.objects.values_list("status").annotate(count=Count("id"))
+    }
     return Response({
         "runtime": configuration,
         "supported_agent_roles": ["risk_intelligence", "supplier_intelligence", "inventory_intelligence", "logistics_intelligence", "procurement_intelligence", "coordinator"],
@@ -55,7 +67,13 @@ def agent_status(request):
         "configured_tool_count": len(list_tools()),
         "tool_access": "read_only",
         "external_processing_notice": "When explicitly enabled and configured, the question and selected read-only ARES tool results are sent to the external model provider.",
-        "execution_mode": "synchronous_bounded_agent_workflow",
+        "execution_mode": "postgresql_durable_worker_queue",
+        "worker_queue": {
+            "active_workers": active_workers,
+            "queued_executions": queue_counts.get("queued", 0),
+            "running_executions": queue_counts.get("running", 0),
+            "stale_after_seconds": settings.ARES_AGENT_TIMEOUT_SECONDS + 30,
+        },
         "execution_limits": {
             "requests_per_user_per_hour": 5,
             "timeout_seconds": settings.ARES_AGENT_TIMEOUT_SECONDS,
@@ -64,8 +82,10 @@ def agent_status(request):
             "max_question_characters": 1200,
             "max_coordinator_specialists": settings.ARES_AGENT_MAX_COORDINATOR_SPECIALISTS,
             "max_coordinator_tool_calls": settings.ARES_AGENT_MAX_COORDINATOR_TOOL_CALLS,
+            "max_parallel_specialists": settings.ARES_AGENT_MAX_PARALLEL_SPECIALISTS,
+            "max_execution_retries": settings.ARES_AGENT_MAX_EXECUTION_RETRIES,
         },
-        "multi_agent_orchestration": "sequential_specialist_pipeline",
+        "multi_agent_orchestration": "parallel_specialists_then_dependent_procurement_then_coordinator",
         "governance": governance_metadata(),
         "provider_reachability_checked": False,
     })
@@ -114,6 +134,41 @@ def agent_executions(request):
     if execution.error_code in {"provider_disabled", "unsupported_provider", "configuration_incomplete", "invalid_provider_endpoint", "provider_unavailable"}:
         return Response(body, status=status.HTTP_503_SERVICE_UNAVAILABLE)
     return Response(body, status=status.HTTP_502_BAD_GATEWAY)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+@throttle_classes([AgentExecutionThrottle])
+def agent_execution_queue(request):
+    serializer = AgentExecutionRequestSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    idempotency_key = request.headers.get("Idempotency-Key", "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9._:-]{8,128}", idempotency_key):
+        raise ValidationError({"Idempotency-Key": "Provide 8–128 letters, digits, dots, underscores, colons, or hyphens."})
+    try:
+        execution, created = enqueue_agent(
+            request.user, serializer.validated_data["agent_id"],
+            serializer.validated_data["question"], idempotency_key,
+            specialist_ids=serializer.validated_data.get("specialists"),
+        )
+    except AgentExecutionFailure as exc:
+        return Response({"error": {"code": exc.code, "message": exc.message}}, status=exc.http_status)
+    execution = AgentExecution.objects.select_related(
+        "workflow_disruption", "workflow_assessment_snapshot",
+    ).prefetch_related("steps", "response_plans").get(pk=execution.pk)
+    return Response({
+        "execution": AgentExecutionReadSerializer(execution).data,
+        "idempotent_replay": not created,
+    }, status=status.HTTP_202_ACCEPTED if created or execution.status in {"queued", "running"} else status.HTTP_200_OK)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+@throttle_classes([AgentExecutionThrottle])
+def cancel_agent_execution_api(request, execution_id):
+    execution = get_object_or_404(AgentExecution, pk=execution_id, requested_by=request.user)
+    execution = cancel_agent_execution(execution, request.user)
+    return Response(AgentExecutionReadSerializer(execution).data, status=status.HTTP_202_ACCEPTED if execution.status == "running" else status.HTTP_200_OK)
 
 
 @api_view(["GET"])
@@ -204,6 +259,41 @@ def disruption_workflows(request):
     if execution.error_code in {"provider_disabled", "unsupported_provider", "configuration_incomplete", "invalid_provider_endpoint", "provider_unavailable"}:
         return Response(body, status=status.HTTP_503_SERVICE_UNAVAILABLE)
     return Response(body, status=status.HTTP_502_BAD_GATEWAY)
+
+
+@api_view(["POST"])
+@permission_classes([IsAuthenticated])
+@throttle_classes([AgentExecutionThrottle])
+def disruption_workflow_queue(request):
+    serializer = DisruptionWorkflowRequestSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    values = serializer.validated_data
+    disruption = get_object_or_404(Disruption, pk=values["disruption_id"])
+    assessment = RiskAssessmentSnapshot.objects.filter(
+        pk=values["assessment_snapshot_id"], disruption=disruption,
+    ).first()
+    if assessment is None:
+        raise ValidationError({"assessment_snapshot_id": "Choose an assessment snapshot belonging to this disruption."})
+    idempotency_key = request.headers.get("Idempotency-Key", "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9._:-]{8,128}", idempotency_key):
+        raise ValidationError({"Idempotency-Key": "Provide 8–128 letters, digits, dots, underscores, colons, or hyphens."})
+    try:
+        execution, created = enqueue_agent(
+            request.user, "coordinator",
+            _disruption_workflow_question(disruption.pk, assessment.pk),
+            idempotency_key, specialist_ids=values["specialists"],
+            workflow_disruption=disruption,
+            workflow_assessment_snapshot=assessment,
+        )
+    except AgentExecutionFailure as exc:
+        return Response({"error": {"code": exc.code, "message": exc.message}}, status=exc.http_status)
+    execution = AgentExecution.objects.select_related(
+        "workflow_disruption", "workflow_assessment_snapshot",
+    ).prefetch_related("steps", "response_plans").get(pk=execution.pk)
+    return Response({
+        "execution": AgentExecutionReadSerializer(execution).data,
+        "idempotent_replay": not created,
+    }, status=status.HTTP_202_ACCEPTED if created or execution.status in {"queued", "running"} else status.HTTP_200_OK)
 
 
 @api_view(["POST"])

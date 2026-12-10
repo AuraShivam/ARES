@@ -15,7 +15,7 @@ docker compose --env-file .env.demo -f compose.demo.yaml ps
 docker compose --env-file .env.demo -f compose.demo.yaml logs --tail=100 api gdacs-worker backup-worker web
 ```
 
-Open [http://localhost:8080](http://localhost:8080). The first startup builds the React bundle and Django image, starts isolated PostgreSQL and Redis containers, applies migrations, and then starts the API, dashboard, GDACS poller, and digital-twin event retry worker. PostgreSQL and Redis are on a private Compose network and are not published to the host; the web port binds only to `127.0.0.1`. Django debug mode and the demo credentials in `.env.demo.example` are intentionally local-only; use them only for this loopback demo.
+Open [http://localhost:8080](http://localhost:8080). The first startup builds the React bundle and Django image, starts isolated PostgreSQL and Redis containers, applies migrations, then starts the API, dashboard, GDACS poller, digital-twin retry worker, and PostgreSQL-backed agent worker. PostgreSQL and Redis are on a private Compose network and are not published to the host; the web port binds only to `127.0.0.1`. Django debug mode and the demo credentials in `.env.demo.example` are intentionally local-only; use them only for this loopback demo.
 
 Create an administrator interactively:
 
@@ -39,6 +39,7 @@ GitHub is appropriate for the repository, collaboration, and build automation. G
 - `migrate` applies Django migrations before the API and workers start.
 - `gdacs-worker` continuously polls GDACS using the configured interval.
 - `digital-twin-retry-worker` retries any durable WebSocket invalidation that could not be published; clients can also recover with the sequence-based changes API.
+- `agent-worker` claims durable AI executions from PostgreSQL, runs bounded specialist workflows, retries transient failures, and recovers stale executions. Queue submissions remain pending if this service is stopped.
 - `notification-worker` is opt-in under the `notifications` Compose profile. It exits without modifying queued notifications while email delivery is disabled.
 - `backup-worker` uses PostgreSQL's custom archive format, validates each dump, rotates local copies, and reports unhealthy when no recent dump exists.
 - In production, PostgreSQL and Redis are external managed/private services. The local demo includes both as isolated Compose services.
@@ -69,7 +70,7 @@ Run on the configured deployment host from the repository root:
 docker compose --env-file .env.production -f compose.production.yaml config --quiet
 docker compose --env-file .env.production -f compose.production.yaml up --build -d
 docker compose --env-file .env.production -f compose.production.yaml ps
-docker compose --env-file .env.production -f compose.production.yaml logs --tail=100 api gdacs-worker backup-worker web
+docker compose --env-file .env.production -f compose.production.yaml logs --tail=100 api agent-worker gdacs-worker backup-worker web
 ```
 
 The first `up` runs the migration service before API and workers start. Confirm required services are healthy, check `https://<ARES_DOMAIN>/api/health/` returns success, load the dashboard, sign in, and exercise a read-only workflow. Create the first administrator interactively:

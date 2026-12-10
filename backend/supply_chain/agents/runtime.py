@@ -4,14 +4,17 @@ import hashlib
 import json
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from datetime import timedelta
 
 from django.conf import settings
-from django.db import IntegrityError, transaction
+from django.contrib.auth import get_user_model
+from django.db import IntegrityError, close_old_connections, transaction
+from django.db.models import Q
 from django.utils import timezone
 
-from ..models import AgentExecution, AgentExecutionStep, AuditEvent
+from ..models import AgentExecution, AgentExecutionStep, AgentWorkerHeartbeat, AuditEvent
 from .contracts import AgentExecutionResultSerializer, SPECIALIST_AGENT_IDS
 from .providers import ProviderFailure, get_provider, provider_configuration, provider_readiness, bounded_retry
 from .tools import AgentToolFailure, execute_read_tool, provider_tool_definitions
@@ -53,6 +56,9 @@ def _execution_audit_state(execution):
         "model_name": execution.model_name,
         "model_version": execution.model_version,
         "attempt_count": execution.attempt_count,
+        "retry_count": execution.retry_count,
+        "cancel_requested": execution.cancel_requested_at is not None,
+        "queued_at": execution.queued_at.isoformat() if execution.queued_at else None,
         "tool_call_count": execution.tool_call_count,
         "duration_ms": execution.duration_ms,
         "error_code": execution.error_code,
@@ -110,6 +116,22 @@ class AgentExecutionFailure(Exception):
         self.http_status = http_status
 
 
+def _raise_if_cancelled(execution):
+    cancelled = AgentExecution.objects.filter(
+        pk=execution.pk, cancel_requested_at__isnull=False,
+    ).exists()
+    if cancelled:
+        raise AgentExecutionFailure(
+            "execution_cancelled", "The execution was cancelled by its requester.", 409,
+        )
+
+
+def _touch_execution(execution):
+    AgentExecution.objects.filter(pk=execution.pk, status="running").update(
+        heartbeat_at=timezone.now(),
+    )
+
+
 AGENT_RESULT_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -164,7 +186,11 @@ def _request_hash(agent_id, question, specialist_ids=None):
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def _get_or_create_execution(user, agent_id, question, idempotency_key, specialist_ids=None):
+def _get_or_create_execution(
+    user, agent_id, question, idempotency_key, specialist_ids=None, *,
+    initial_status="running", request_payload=None,
+    workflow_disruption=None, workflow_assessment_snapshot=None,
+):
     request_hash = _request_hash(agent_id, question, specialist_ids)
     idempotency_fingerprint = hashlib.sha256(idempotency_key.encode("utf-8")).hexdigest()
     existing = AgentExecution.objects.filter(requested_by=user, idempotency_key=idempotency_fingerprint).first()
@@ -179,8 +205,13 @@ def _get_or_create_execution(user, agent_id, question, idempotency_key, speciali
                 policy_version=AGENT_POLICY_VERSION,
                 idempotency_key=idempotency_fingerprint,
                 request_hash=request_hash,
-                status="running",
-                started_at=timezone.now(),
+                status=initial_status,
+                request_payload=request_payload or {},
+                workflow_disruption=workflow_disruption,
+                workflow_assessment_snapshot=workflow_assessment_snapshot,
+                queued_at=timezone.now() if initial_status == "queued" else None,
+                started_at=timezone.now() if initial_status == "running" else None,
+                heartbeat_at=timezone.now() if initial_status == "running" else None,
             )
             _audit_execution(execution, "create")
         return execution, True, request_hash
@@ -313,6 +344,8 @@ def _run_provider(
     model_version = ""
 
     while True:
+        _raise_if_cancelled(execution)
+        _touch_execution(execution)
         response_data, used_attempts = bounded_retry(
             lambda remaining: provider.create_response(
                 input_items,
@@ -325,6 +358,8 @@ def _run_provider(
             deadline=deadline,
         )
         attempts += used_attempts
+        _raise_if_cancelled(execution)
+        _touch_execution(execution)
         reported_model = response_data.get("model")
         model_version = reported_model[:120] if isinstance(reported_model, str) else ""
         progress["attempt_count"] = attempts
@@ -368,6 +403,7 @@ def _run_provider(
             raise AgentExecutionFailure("tool_call_limit", "The agent exceeded its configured read-only tool-call limit.")
         input_items.extend(output_items)
         for item in tool_calls:
+            _raise_if_cancelled(execution)
             tool_call_count += 1
             progress["tool_call_count"] = tool_call_count
             call_id, output = _read_tool_call(item, user, allowed_tools)
@@ -386,6 +422,8 @@ def _duration_ms(started):
 def _merge_progress(total, current):
     for key in ("attempt_count", "tool_call_count", "input_tokens", "output_tokens"):
         total[key] += current.get(key, 0) or 0
+    if current.get("failed_attempts_included"):
+        total["failed_attempts_included"] = True
 
 
 def _finish_step(step, *, status, progress, started, result=None, input_references=None, error_code="", error_message=""):
@@ -451,7 +489,7 @@ def _run_recorded_step(
         raise
     except AgentExecutionFailure as exc:
         _finish_step(
-            step, status="failed", progress=progress, started=started,
+            step, status="cancelled" if exc.code == "execution_cancelled" else "failed", progress=progress, started=started,
             error_code=exc.code, error_message=exc.message,
         )
         _merge_progress(root_progress, progress)
@@ -482,7 +520,7 @@ def _run_coordinator(question, user, provider, configuration, execution, special
     deadline = time.monotonic() + configuration.timeout_seconds
     reports = []
     evidence_by_key = {}
-    next_sequence = 1
+    next_sequence = (execution.steps.order_by("-sequence").values_list("sequence", flat=True).first() or 0) + 1
 
     for agent_id in specialist_ids:
         remaining_tools = configuration.max_coordinator_tool_calls - progress["tool_call_count"]
@@ -532,24 +570,455 @@ def _run_coordinator(question, user, provider, configuration, execution, special
     )
 
 
-def _finish_failure(execution, code, message, attempts=0, tool_call_count=0, input_tokens=None, output_tokens=None, started=None):
+def _record_skipped_step(execution, sequence, agent_id, code, message):
+    now = timezone.now()
+    AgentExecutionStep.objects.create(
+        execution=execution, sequence=sequence, kind="specialist", agent_id=agent_id,
+        prompt_version=prompt_version_for(agent_id), status="skipped",
+        error_code=code[:80], error_message=message[:500], started_at=now,
+        completed_at=now, duration_ms=0,
+    )
+
+
+def _run_coordinator_parallel(question, user, provider, configuration, execution, specialist_ids, progress):
+    """Run independent specialists concurrently, then procurement, then synthesis."""
+    if not specialist_ids or any(agent_id not in SPECIALIST_AGENT_IDS for agent_id in specialist_ids):
+        raise AgentExecutionFailure("invalid_specialist_selection", "The coordinator received an unsupported specialist selection.", 400)
+    sequence_base = (execution.steps.order_by("-sequence").values_list("sequence", flat=True).first() or 0) + 1
+    total_budget = configuration.max_coordinator_tool_calls
+    base_budget, remainder = divmod(total_budget, len(specialist_ids))
+    budgets = {
+        agent_id: max(1, base_budget + (1 if index < remainder else 0))
+        for index, agent_id in enumerate(specialist_ids)
+    }
+    independent_ids = [agent_id for agent_id in specialist_ids if agent_id != "procurement_intelligence"]
+    outcomes = {}
+    deadline = time.monotonic() + configuration.timeout_seconds
+
+    def run_specialist(agent_id, sequence):
+        local_progress = {"attempt_count": 0, "tool_call_count": 0, "input_tokens": 0, "output_tokens": 0}
+        close_old_connections()
+        try:
+            _raise_if_cancelled(execution)
+            thread_user = get_user_model().objects.get(pk=user.pk)
+            specialist_configuration = replace(
+                configuration,
+                max_tool_calls=min(configuration.max_tool_calls, budgets[agent_id]),
+            )
+            response = _run_recorded_step(
+                execution=execution, sequence=sequence, kind="specialist", agent_id=agent_id,
+                question=question, user=thread_user, provider=get_provider() or provider,
+                configuration=specialist_configuration, root_progress=local_progress,
+                deadline=deadline,
+            )
+            return response, local_progress, None
+        except (ProviderFailure, AgentExecutionFailure) as exc:
+            return None, local_progress, exc
+        except Exception:
+            logger.exception("Parallel specialist failed", extra={"execution_id": str(execution.pk), "agent_id": agent_id})
+            return None, local_progress, AgentExecutionFailure(
+                "agent_runtime_error", "ARES could not complete this specialist stage.",
+            )
+        finally:
+            close_old_connections()
+
+    worker_limit = max(1, min(
+        getattr(settings, "ARES_AGENT_MAX_PARALLEL_SPECIALISTS", 3), len(independent_ids) or 1,
+    ))
+    with ThreadPoolExecutor(max_workers=worker_limit, thread_name_prefix="ares-agent") as pool:
+        futures = {
+            pool.submit(run_specialist, agent_id, sequence_base + index): agent_id
+            for index, agent_id in enumerate(independent_ids)
+        }
+        for future in as_completed(futures):
+            agent_id = futures[future]
+            response, local_progress, error = future.result()
+            _merge_progress(progress, local_progress)
+            outcomes[agent_id] = (response, error)
+            _touch_execution(execution)
+
+    retryable_errors = [
+        error for _, error in outcomes.values()
+        if isinstance(error, ProviderFailure) and error.retryable
+    ]
+    if retryable_errors:
+        raise retryable_errors[0]
+
+    reports, successful_ids, partial_errors, evidence_by_key = [], set(), [], {}
+    for agent_id in specialist_ids:
+        if agent_id == "procurement_intelligence":
+            continue
+        response, error = outcomes.get(agent_id, (None, None))
+        if response:
+            successful_ids.add(agent_id)
+            reports.append({"agent_id": agent_id, "status": "succeeded", "result": response["result"]})
+            for reference in response["input_references"]:
+                key = (reference["reference_type"], reference["reference_id"])
+                references = evidence_by_key.setdefault(key, [])
+                if reference not in references:
+                    references.append(reference)
+        else:
+            code = getattr(error, "code", "agent_runtime_error")
+            message = f"{agent_id.replace('_', ' ').capitalize()} did not complete; review its stage status and recorded data gaps."
+            reports.append({"agent_id": agent_id, "status": "failed", "error_code": code})
+            partial_errors.append({"code": code, "message": message, "retryable": False})
+
+    if "procurement_intelligence" in specialist_ids:
+        sequence = sequence_base + len(specialist_ids)
+        dependencies = {"supplier_intelligence", "inventory_intelligence"}
+        if dependencies.issubset(successful_ids):
+            _raise_if_cancelled(execution)
+            procurement_progress = {"attempt_count": 0, "tool_call_count": 0, "input_tokens": 0, "output_tokens": 0}
+            procurement_configuration = replace(
+                configuration,
+                max_tool_calls=min(configuration.max_tool_calls, budgets["procurement_intelligence"]),
+            )
+            try:
+                procurement = _run_recorded_step(
+                    execution=execution, sequence=sequence, kind="specialist",
+                    agent_id="procurement_intelligence", question=question, user=user,
+                    provider=provider, configuration=procurement_configuration,
+                    root_progress=procurement_progress, deadline=deadline,
+                    supporting_reports=[report for report in reports if report["agent_id"] in dependencies],
+                    instructions_override=(
+                        f"{SYSTEM_INSTRUCTIONS}\nSelected role focus: {AGENT_FOCUS['procurement_intelligence']} "
+                        "Use the completed supplier and inventory reports as context and independently verify relevant facts with allowed read-only tools."
+                    ),
+                )
+                _merge_progress(progress, procurement_progress)
+                successful_ids.add("procurement_intelligence")
+                reports.append({"agent_id": "procurement_intelligence", "status": "succeeded", "result": procurement["result"]})
+                for reference in procurement["input_references"]:
+                    key = (reference["reference_type"], reference["reference_id"])
+                    references = evidence_by_key.setdefault(key, [])
+                    if reference not in references:
+                        references.append(reference)
+            except ProviderFailure as exc:
+                _merge_progress(progress, procurement_progress)
+                if exc.retryable:
+                    raise
+                reports.append({"agent_id": "procurement_intelligence", "status": "failed", "error_code": exc.code})
+                partial_errors.append({"code": exc.code, "message": "Procurement analysis did not complete; review its stage status and recorded data gaps.", "retryable": False})
+            except AgentExecutionFailure as exc:
+                _merge_progress(progress, procurement_progress)
+                reports.append({"agent_id": "procurement_intelligence", "status": "failed", "error_code": exc.code})
+                partial_errors.append({"code": exc.code, "message": "Procurement analysis did not complete; review its stage status and recorded data gaps.", "retryable": False})
+        else:
+            message = "Procurement analysis was skipped because supplier and inventory assessments did not both complete."
+            _record_skipped_step(execution, sequence, "procurement_intelligence", "dependency_failed", message)
+            reports.append({"agent_id": "procurement_intelligence", "status": "skipped", "error_code": "dependency_failed"})
+            partial_errors.append({"code": "dependency_failed", "message": message, "retryable": False})
+
+    if not successful_ids:
+        raise AgentExecutionFailure("specialists_unavailable", "No selected specialist completed with verified evidence.")
+    _raise_if_cancelled(execution)
+    synthesis = _run_recorded_step(
+        execution=execution, sequence=sequence_base + len(specialist_ids) + 1,
+        kind="coordination", agent_id="coordinator", question=question, user=user,
+        provider=provider, configuration=replace(configuration, max_tool_calls=0),
+        root_progress=progress, deadline=deadline, tool_limit=0,
+        allowed_tools_override=set(),
+        inherited_evidence=[reference for references in evidence_by_key.values() for reference in references],
+        supporting_reports=reports, instructions_override=COORDINATOR_INSTRUCTIONS,
+    )
+    if partial_errors:
+        synthesis["partial_errors"] = partial_errors
+    return synthesis
+
+
+def _finish_terminal(execution, status_value, code="", message="", *, result=None, references=None,
+                     attempts=None, tool_call_count=None, input_tokens=None, output_tokens=None,
+                     started=None):
     before = {"status": execution.status}
-    execution.status = "failed"
+    execution.status = status_value
+    execution.error_code = code[:80]
+    execution.error_message = message[:500]
+    if result is not None:
+        execution.result = result
+    if references is not None:
+        execution.input_references = references
+    if attempts is not None:
+        execution.attempt_count = attempts
+    if tool_call_count is not None:
+        execution.tool_call_count = tool_call_count
+    execution.input_tokens = input_tokens
+    execution.output_tokens = output_tokens
+    execution.request_payload = {}
+    execution.completed_at = timezone.now()
+    execution.heartbeat_at = execution.completed_at
+    if started is not None:
+        execution.duration_ms = (execution.duration_ms or 0) + _duration_ms(started)
+    with transaction.atomic():
+        execution.save(update_fields=[
+            "status", "error_code", "error_message", "result", "input_references", "request_payload",
+            "attempt_count", "tool_call_count", "input_tokens", "output_tokens", "provider", "model_name",
+            "model_version", "completed_at", "heartbeat_at", "duration_ms", "updated_at",
+        ])
+        _audit_execution(execution, "update", before=before)
+
+
+def _finish_failure(execution, code, message, attempts=0, tool_call_count=0,
+                    input_tokens=None, output_tokens=None, started=None):
+    _finish_terminal(
+        execution, "failed", code, message, attempts=attempts, tool_call_count=tool_call_count,
+        input_tokens=input_tokens, output_tokens=output_tokens, started=started,
+    )
+
+
+def _finish_cancelled(execution, *, started=None):
+    _finish_terminal(
+        execution, "cancelled", "execution_cancelled", "The execution was cancelled by its requester.",
+        attempts=execution.attempt_count, tool_call_count=execution.tool_call_count,
+        input_tokens=execution.input_tokens, output_tokens=execution.output_tokens, started=started,
+    )
+
+
+def _schedule_retry(execution, code, message, *, attempts, tool_call_count,
+                    input_tokens, output_tokens, started):
+    before = {"status": execution.status}
+    execution.status = "queued"
     execution.error_code = code[:80]
     execution.error_message = message[:500]
     execution.attempt_count = attempts
     execution.tool_call_count = tool_call_count
     execution.input_tokens = input_tokens
     execution.output_tokens = output_tokens
-    execution.completed_at = timezone.now()
-    execution.duration_ms = _duration_ms(started) if started is not None else None
+    execution.retry_count += 1
+    delay = min(60, 2 ** execution.retry_count * 2)
+    execution.next_retry_at = timezone.now() + timedelta(seconds=delay)
+    execution.heartbeat_at = timezone.now()
+    execution.duration_ms = (execution.duration_ms or 0) + (_duration_ms(started) if started is not None else 0)
     with transaction.atomic():
         execution.save(update_fields=[
             "status", "error_code", "error_message", "attempt_count", "tool_call_count",
-            "input_tokens", "output_tokens", "provider", "model_name", "model_version",
-            "completed_at", "duration_ms", "updated_at",
+            "input_tokens", "output_tokens", "retry_count", "next_retry_at", "heartbeat_at",
+            "duration_ms", "updated_at",
         ])
         _audit_execution(execution, "update", before=before)
+
+
+def _execute_created_execution(execution, user, agent_id, question, specialist_ids=None, *,
+                               parallel=False, allow_retries=False):
+    readiness = provider_readiness()
+    if readiness["status"] != "configured":
+        _finish_failure(execution, readiness["code"], "The AI provider is unavailable or not fully configured.")
+        execution.refresh_from_db()
+        return execution
+
+    provider = get_provider()
+    configuration = provider_configuration()
+    if configuration is not None:
+        execution.provider = configuration.provider
+        execution.model_name = configuration.model
+    if provider is None or configuration is None:
+        _finish_failure(execution, "provider_unavailable", "The configured AI provider is unavailable.")
+        execution.refresh_from_db()
+        return execution
+
+    started = time.monotonic()
+    progress = {"attempt_count": 0, "tool_call_count": 0, "input_tokens": 0, "output_tokens": 0}
+    try:
+        _raise_if_cancelled(execution)
+        if agent_id == "coordinator":
+            response = (
+                _run_coordinator_parallel(question, user, provider, configuration, execution, specialist_ids, progress)
+                if parallel else
+                _run_coordinator(question, user, provider, configuration, execution, specialist_ids, progress)
+            )
+        else:
+            response = _run_provider(question, user, agent_id, provider, configuration, execution, progress)
+        _raise_if_cancelled(execution)
+        partial_errors = response.get("partial_errors", [])
+        result = response["result"]
+        terminal_status = "partial" if partial_errors else "succeeded"
+        if partial_errors:
+            result = {**result, "status": "partial", "errors": partial_errors}
+        execution.provider = configuration.provider
+        execution.model_name = configuration.model
+        execution.model_version = response["model_version"]
+        attempts = progress["attempt_count"] if agent_id == "coordinator" else response["attempt_count"]
+        tool_calls = progress["tool_call_count"] if agent_id == "coordinator" else response["tool_call_count"]
+        input_tokens = (progress["input_tokens"] or None) if agent_id == "coordinator" else response["input_tokens"]
+        output_tokens = (progress["output_tokens"] or None) if agent_id == "coordinator" else response["output_tokens"]
+        _finish_terminal(
+            execution, terminal_status, result=result, references=response["input_references"],
+            attempts=attempts, tool_call_count=tool_calls, input_tokens=input_tokens,
+            output_tokens=output_tokens, started=started,
+        )
+    except ProviderFailure as exc:
+        logger.warning("Agent provider request failed", extra={"execution_id": str(execution.pk), "error_code": exc.code, "retryable": exc.retryable})
+        attempts = progress["attempt_count"] if progress.get("failed_attempts_included") else progress["attempt_count"] + exc.attempt_count
+        cancellation_requested = AgentExecution.objects.filter(pk=execution.pk, cancel_requested_at__isnull=False).exists()
+        if cancellation_requested:
+            _finish_cancelled(execution, started=started)
+        elif allow_retries and exc.retryable and execution.retry_count < settings.ARES_AGENT_MAX_EXECUTION_RETRIES:
+            _schedule_retry(execution, exc.code, exc.message, attempts=attempts,
+                            tool_call_count=progress["tool_call_count"], input_tokens=progress["input_tokens"] or None,
+                            output_tokens=progress["output_tokens"] or None, started=started)
+        else:
+            _finish_failure(execution, exc.code, exc.message, attempts=attempts,
+                            tool_call_count=progress["tool_call_count"], input_tokens=progress["input_tokens"] or None,
+                            output_tokens=progress["output_tokens"] or None, started=started)
+    except AgentExecutionFailure as exc:
+        if exc.code == "execution_cancelled" or execution.cancel_requested_at:
+            _finish_cancelled(execution, started=started)
+        else:
+            logger.warning("Agent execution rejected", extra={"execution_id": str(execution.pk), "error_code": exc.code})
+            _finish_failure(execution, exc.code, exc.message, attempts=progress["attempt_count"],
+                            tool_call_count=progress["tool_call_count"], input_tokens=progress["input_tokens"] or None,
+                            output_tokens=progress["output_tokens"] or None, started=started)
+    except Exception:
+        logger.exception("Unexpected agent runtime failure", extra={"execution_id": str(execution.pk)})
+        _finish_failure(execution, "agent_runtime_error", "ARES could not complete the agent execution.",
+                        attempts=progress["attempt_count"], tool_call_count=progress["tool_call_count"],
+                        input_tokens=progress["input_tokens"] or None, output_tokens=progress["output_tokens"] or None,
+                        started=started)
+    execution.refresh_from_db()
+    return execution
+
+
+def _normalise_queued_specialists(specialist_ids):
+    selected = list(specialist_ids or SPECIALIST_AGENT_IDS)
+    if "procurement_intelligence" in selected:
+        # Procurement must run only after its supplier and inventory inputs.
+        for dependency in ("supplier_intelligence", "inventory_intelligence"):
+            if dependency not in selected:
+                selected.append(dependency)
+        selected = [item for item in selected if item != "procurement_intelligence"] + ["procurement_intelligence"]
+    if len(selected) > settings.ARES_AGENT_MAX_COORDINATOR_SPECIALISTS:
+        raise AgentExecutionFailure(
+            "specialist_limit_exceeded",
+            "Procurement analysis requires supplier and inventory specialists and exceeds this deployment's specialist limit.",
+            400,
+        )
+    return selected
+
+
+def enqueue_agent(user, agent_id, question, idempotency_key, specialist_ids=None, *,
+                  workflow_disruption=None, workflow_assessment_snapshot=None):
+    if agent_id == "coordinator":
+        specialist_ids = _normalise_queued_specialists(specialist_ids)
+    else:
+        specialist_ids = None
+    readiness = provider_readiness()
+    if readiness["status"] != "configured" or provider_configuration() is None:
+        raise AgentExecutionFailure(
+            readiness.get("code", "provider_unavailable"),
+            "The AI provider is unavailable or not fully configured.",
+            503,
+        )
+    execution, created, digest = _get_or_create_execution(
+        user, agent_id, question, idempotency_key, specialist_ids,
+        initial_status="queued",
+        request_payload={"question": question, "specialist_ids": specialist_ids or []},
+        workflow_disruption=workflow_disruption,
+        workflow_assessment_snapshot=workflow_assessment_snapshot,
+    )
+    if not created and execution.request_hash != digest:
+        raise AgentExecutionFailure("idempotency_conflict", "This Idempotency-Key was already used for a different request.", 409)
+    if not created and (
+        execution.workflow_disruption_id != getattr(workflow_disruption, "pk", None)
+        or execution.workflow_assessment_snapshot_id != getattr(workflow_assessment_snapshot, "pk", None)
+    ):
+        raise AgentExecutionFailure("workflow_context_conflict", "This idempotency key belongs to a different disruption workflow.", 409)
+    return execution, created
+
+
+def process_next_agent_execution():
+    """Claim and process one due row with a short PostgreSQL skip-locked claim."""
+    now = timezone.now()
+    with transaction.atomic():
+        execution = AgentExecution.objects.select_for_update(skip_locked=True).filter(
+            status="queued",
+        ).filter(Q(next_retry_at__isnull=True) | Q(next_retry_at__lte=now)).order_by("queued_at", "created_at").first()
+        if execution is None:
+            return None
+        before = {"status": execution.status}
+        execution.status = "running"
+        execution.started_at = execution.started_at or now
+        execution.heartbeat_at = now
+        execution.queue_wait_ms = max(0, int((now - (execution.queued_at or execution.created_at)).total_seconds() * 1000))
+        execution.next_retry_at = None
+        execution.save(update_fields=["status", "started_at", "heartbeat_at", "queue_wait_ms", "next_retry_at", "updated_at"])
+        _audit_execution(execution, "update", before=before)
+    payload = execution.request_payload or {}
+    user = get_user_model().objects.filter(pk=execution.requested_by_id).first()
+    if user is None:
+        _finish_failure(execution, "requester_unavailable", "The execution requester is no longer available.")
+        return execution
+    return _execute_created_execution(
+        execution, user, execution.agent_id, payload.get("question", ""),
+        payload.get("specialist_ids") or None, parallel=True, allow_retries=True,
+    )
+
+
+def recover_stale_agent_executions():
+    """Requeue abandoned work after its bounded provider timeout plus grace."""
+    cutoff = timezone.now() - timedelta(seconds=settings.ARES_AGENT_TIMEOUT_SECONDS + 30)
+    stale_ids = list(AgentExecution.objects.filter(status="running").filter(
+        Q(heartbeat_at__lt=cutoff) | Q(heartbeat_at__isnull=True, started_at__lt=cutoff),
+    ).values_list("pk", flat=True)[:100])
+    recovered = 0
+    for execution_id in stale_ids:
+        with transaction.atomic():
+            execution = AgentExecution.objects.select_for_update().filter(pk=execution_id, status="running").first()
+            if execution is None:
+                continue
+            before = {"status": execution.status}
+            AgentExecutionStep.objects.filter(execution=execution, status="running").update(
+                status="failed", error_code="worker_interrupted",
+                error_message="The worker stopped before this stage finished.", completed_at=timezone.now(),
+            )
+            if execution.cancel_requested_at:
+                execution.status = "cancelled"
+                execution.error_code = "execution_cancelled"
+                execution.error_message = "The execution was cancelled by its requester."
+                execution.request_payload = {}
+                execution.completed_at = timezone.now()
+            elif execution.request_payload and execution.retry_count < settings.ARES_AGENT_MAX_EXECUTION_RETRIES:
+                execution.status = "queued"
+                execution.error_code = "worker_interrupted"
+                execution.error_message = "The worker stopped unexpectedly; ARES queued a bounded retry."
+                execution.retry_count += 1
+                execution.next_retry_at = timezone.now() + timedelta(seconds=min(60, 2 ** execution.retry_count * 2))
+                execution.heartbeat_at = timezone.now()
+            else:
+                execution.status = "failed"
+                execution.error_code = "worker_interrupted"
+                execution.error_message = "The worker stopped unexpectedly and no retries remain."
+                execution.request_payload = {}
+                execution.completed_at = timezone.now()
+            execution.save(update_fields=[
+                "status", "error_code", "error_message", "request_payload", "retry_count",
+                "next_retry_at", "heartbeat_at", "completed_at", "updated_at",
+            ])
+            _audit_execution(execution, "update", before=before)
+            recovered += 1
+    return recovered
+
+
+def cancel_agent_execution(execution, requester):
+    with transaction.atomic():
+        current = AgentExecution.objects.select_for_update().get(pk=execution.pk, requested_by=requester)
+        before = {"status": current.status}
+        if current.status == "queued":
+            current.status = "cancelled"
+            current.cancel_requested_at = timezone.now()
+            current.completed_at = current.cancel_requested_at
+            current.request_payload = {}
+            current.error_code = "execution_cancelled"
+            current.error_message = "The execution was cancelled by its requester."
+            current.save(update_fields=[
+                "status", "cancel_requested_at", "completed_at", "request_payload",
+                "error_code", "error_message", "updated_at",
+            ])
+            _audit_execution(current, "update", before=before)
+        elif current.status == "running" and current.cancel_requested_at is None:
+            current.cancel_requested_at = timezone.now()
+            current.save(update_fields=["cancel_requested_at", "updated_at"])
+            _audit_execution(current, "update", before=before)
+    current.refresh_from_db()
+    return current
 
 
 def execute_agent(user, agent_id, question, idempotency_key, specialist_ids=None):
@@ -563,71 +1032,9 @@ def execute_agent(user, agent_id, question, idempotency_key, specialist_ids=None
     if not created:
         if execution.request_hash != digest:
             raise AgentExecutionFailure("idempotency_conflict", "This Idempotency-Key was already used for a different request.", 409)
-        if execution.status == "running" and execution.started_at < timezone.now() - timedelta(seconds=settings.ARES_AGENT_TIMEOUT_SECONDS + 30):
+        if execution.status == "running" and execution.started_at and execution.started_at < timezone.now() - timedelta(seconds=settings.ARES_AGENT_TIMEOUT_SECONDS + 30):
             _finish_failure(execution, "execution_interrupted", "The previous execution did not finish; submit again with a new Idempotency-Key.")
             execution.refresh_from_db()
         return execution, False
-
-    readiness = provider_readiness()
-    if readiness["status"] != "configured":
-        _finish_failure(execution, readiness["code"], "The AI provider is unavailable or not fully configured.")
-        execution.refresh_from_db()
-        return execution, True
-
-    provider = get_provider()
-    configuration = provider_configuration()
-    if configuration is not None:
-        execution.provider = configuration.provider
-        execution.model_name = configuration.model
-    if provider is None or configuration is None:
-        _finish_failure(execution, "provider_unavailable", "The configured AI provider is unavailable.")
-        execution.refresh_from_db()
-        return execution, True
-
-    started = time.monotonic()
-    progress = {"attempt_count": 0, "tool_call_count": 0, "input_tokens": 0, "output_tokens": 0}
-    try:
-        if agent_id == "coordinator":
-            response = _run_coordinator(
-                question, user, provider, configuration, execution, specialist_ids, progress,
-            )
-        else:
-            response = _run_provider(question, user, agent_id, provider, configuration, execution, progress)
-        before = {"status": execution.status}
-        execution.status = "succeeded"
-        execution.input_references = response["input_references"]
-        execution.result = response["result"]
-        execution.provider = configuration.provider
-        execution.model_name = configuration.model
-        execution.model_version = response["model_version"]
-        if agent_id == "coordinator":
-            execution.attempt_count = progress["attempt_count"]
-            execution.tool_call_count = progress["tool_call_count"]
-            execution.input_tokens = progress["input_tokens"] or None
-            execution.output_tokens = progress["output_tokens"] or None
-        else:
-            execution.attempt_count = response["attempt_count"]
-            execution.tool_call_count = response["tool_call_count"]
-            execution.input_tokens = response["input_tokens"]
-            execution.output_tokens = response["output_tokens"]
-        execution.completed_at = timezone.now()
-        execution.duration_ms = _duration_ms(started)
-        with transaction.atomic():
-            execution.save(update_fields=[
-                "status", "input_references", "result", "provider", "model_name", "model_version",
-                "attempt_count", "tool_call_count", "input_tokens", "output_tokens",
-                "completed_at", "duration_ms", "updated_at",
-            ])
-            _audit_execution(execution, "update", before=before)
-    except ProviderFailure as exc:
-        logger.warning("Agent provider request failed", extra={"execution_id": str(execution.pk), "error_code": exc.code})
-        attempts = progress["attempt_count"] if progress.get("failed_attempts_included") else progress["attempt_count"] + exc.attempt_count
-        _finish_failure(execution, exc.code, exc.message, attempts=attempts, tool_call_count=progress["tool_call_count"], input_tokens=progress["input_tokens"] or None, output_tokens=progress["output_tokens"] or None, started=started)
-    except AgentExecutionFailure as exc:
-        logger.warning("Agent execution rejected", extra={"execution_id": str(execution.pk), "error_code": exc.code})
-        _finish_failure(execution, exc.code, exc.message, attempts=progress["attempt_count"], tool_call_count=progress["tool_call_count"], input_tokens=progress["input_tokens"] or None, output_tokens=progress["output_tokens"] or None, started=started)
-    except Exception:
-        logger.exception("Unexpected agent runtime failure", extra={"execution_id": str(execution.pk)})
-        _finish_failure(execution, "agent_runtime_error", "ARES could not complete the agent execution.", attempts=progress["attempt_count"], tool_call_count=progress["tool_call_count"], input_tokens=progress["input_tokens"] or None, output_tokens=progress["output_tokens"] or None, started=started)
-    execution.refresh_from_db()
+    execution = _execute_created_execution(execution, user, agent_id, question, specialist_ids)
     return execution, True
