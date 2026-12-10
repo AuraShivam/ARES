@@ -102,6 +102,32 @@ def build_agent_data_readiness(today=None):
         if coverage_days >= MIN_HISTORY_DAYS and issue_days >= MIN_ISSUE_DAYS:
             forecast_ready_materials += 1
 
+    warehouse_issue_profiles = InventoryMovement.objects.filter(
+        movement_type="issue",
+        occurred_at__gte=history_start,
+        occurred_at__lte=today,
+        inventory__warehouse__isnull=False,
+    ).values("inventory__material_id", "inventory__warehouse_id").annotate(
+        issue_days=Count("occurred_at", distinct=True),
+        first_issue=Min("occurred_at"),
+    )
+    warehouse_history_scopes = 0
+    warehouse_ready_scopes = 0
+    for row in warehouse_issue_profiles:
+        warehouse_history_scopes += 1
+        coverage_days = (today - row["first_issue"]).days + 1
+        if coverage_days >= MIN_HISTORY_DAYS and row["issue_days"] >= MIN_ISSUE_DAYS:
+            warehouse_ready_scopes += 1
+    warehouse_inventory_scopes = set(Inventory.objects.filter(
+        warehouse__isnull=False,
+    ).values_list("material_id", "warehouse_id"))
+    warehouse_inventory_scopes.update(InventoryMovement.objects.filter(
+        movement_type="issue",
+        occurred_at__gte=history_start,
+        occurred_at__lte=today,
+        inventory__warehouse__isnull=False,
+    ).values_list("inventory__material_id", "inventory__warehouse_id").distinct())
+
     verified = list(Shipment.objects.filter(
         delivery_outcome_verified=True,
         status="delivered",
@@ -236,6 +262,9 @@ def build_agent_data_readiness(today=None):
                     "materials_total": materials,
                     "materials_with_issue_history": materials_with_history,
                     "materials_meeting_history_threshold": forecast_ready_materials,
+                    "warehouse_material_scopes_total": len(warehouse_inventory_scopes),
+                    "warehouse_scopes_with_issue_history": warehouse_history_scopes,
+                    "warehouse_scopes_meeting_history_threshold": warehouse_ready_scopes,
                     "minimum_history_days": MIN_HISTORY_DAYS,
                     "minimum_distinct_issue_days": MIN_ISSUE_DAYS,
                     "lookback_days": LOOKBACK_DAYS,

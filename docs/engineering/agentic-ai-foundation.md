@@ -22,7 +22,7 @@ The report exposes separate readiness for deterministic risk assessment, dated-d
 
 ### Current data requirements reflected by the report
 
-- Demand forecast eligibility is counted per material using the existing model's 180-day window, minimum 60 days of history, and at least 10 distinct issue dates.
+- Demand forecast eligibility is counted for network materials and material/warehouse scopes using the model's 180-day window, minimum 60 days of history, and at least 10 distinct issue dates. The readiness payload reports warehouse scope counts separately from network material counts.
 - Shipment-delay model readiness follows the existing model's minimum 40 consistent approver-verified deliveries, with at least 10 late and 10 on-time examples. Delay-duration readiness is reported separately and needs 8 late examples.
 - Supplier/material qualifications, capacity, quotes, and contract constraints are modeled with source provenance and authenticated APIs. The alternative-evaluation API treats unverified or stale values as conditional; the current AI supplier specialist tools do not yet call that API.
 - Shipment records can include endpoints and an optional source-attributed GeoJSON path. ARES does not supply a route provider, live carrier tracking, traffic feed, or route alternatives provider.

@@ -19,6 +19,7 @@ from .demand_forecast import (
     LOOKBACK_DAYS,
     MIN_HISTORY_DAYS,
     MIN_ISSUE_DAYS,
+    MODEL_VERSION as DEMAND_MODEL_VERSION,
     _fit_and_forecast,
     _series_for_material,
 )
@@ -40,11 +41,12 @@ from .predictive_risk import (
 
 
 LOGGER = logging.getLogger("ares.models")
-DEMAND_MODEL_VERSION = "ARES material demand forecast v1"
-EVALUATION_VERSION = "ARES chronological evaluation v1"
+EVALUATION_VERSION = "ARES chronological evaluation v2"
 SHIPMENT_TRAIN_FRACTION = 0.8
 MIN_HOLDOUT_ROWS_PER_CLASS = 5
 DEMAND_HOLDOUT_DAYS = 90
+DEMAND_ROLLING_ORIGIN_OFFSETS = (150, 120, 90)
+DEMAND_ROLLING_MIN_FOLDS = 2
 MIN_DEMAND_MATERIALS = 3
 DEMAND_HORIZONS = (7, 30, 90)
 
@@ -117,7 +119,9 @@ def _binary_metrics(labels, probabilities):
 
 
 def _relative_improvement(baseline, model):
-    return _round((baseline - model) / baseline * 100) if baseline > 0 else None
+    if baseline is None or model is None or baseline <= 0:
+        return None
+    return _round((baseline - model) / baseline * 100)
 
 
 def _shipment_evaluation(as_of_date):
@@ -321,24 +325,22 @@ def _regression_metrics(actual_by_material, forecast_by_material):
 
 
 def _demand_evaluation(as_of_date):
-    cutoff = as_of_date - timedelta(days=DEMAND_HOLDOUT_DAYS)
-    # Keep 180 training days before the cutoff plus the 90-day out-of-time target window.
-    history_start = cutoff - timedelta(days=LOOKBACK_DAYS - 1)
+    max_offset = max(DEMAND_ROLLING_ORIGIN_OFFSETS)
+    history_start = as_of_date - timedelta(days=LOOKBACK_DAYS + max_offset - 1)
     movement_rows = list(
         InventoryMovement.objects.filter(
             movement_type="issue",
             occurred_at__gte=history_start,
             occurred_at__lte=as_of_date,
         )
-        .values("id", "inventory__material_id", "occurred_at", "quantity_delta", "created_at")
-        .order_by("inventory__material_id", "occurred_at", "created_at", "id")
+        .values("id", "inventory__material_id", "inventory__warehouse_id", "occurred_at", "quantity_delta", "created_at")
+        .order_by("inventory__material_id", "inventory__warehouse_id", "occurred_at", "created_at", "id")
     )
-    histories = defaultdict(list)
-    training_daily = defaultdict(float)
-    holdout_daily = defaultdict(float)
+    histories = {"network": defaultdict(list), "warehouse": defaultdict(list)}
     canonical_movements = []
     for row in movement_rows:
         material_id = row["inventory__material_id"]
+        warehouse_id = row["inventory__warehouse_id"]
         quantity = abs(float(row["quantity_delta"] or 0))
         recorded_at = timezone.localtime(row["created_at"])
         if recorded_at.date() > as_of_date:
@@ -346,96 +348,181 @@ def _demand_evaluation(as_of_date):
         canonical_movements.append({
             "id": str(row["id"]),
             "material_id": str(material_id),
+            "warehouse_id": str(warehouse_id) if warehouse_id else None,
             "occurred_at": row["occurred_at"].isoformat(),
             "recorded_at": recorded_at.isoformat(),
             "quantity": format(quantity, ".8f"),
         })
-        if row["occurred_at"] <= cutoff and recorded_at.date() <= cutoff:
-            training_daily[(material_id, row["occurred_at"])] += quantity
-        elif cutoff < row["occurred_at"] <= as_of_date:
-            holdout_daily[(material_id, row["occurred_at"])] += quantity
-
-    for (material_id, day), quantity in sorted(training_daily.items(), key=lambda item: (str(item[0][0]), item[0][1])):
-        histories[material_id].append({"occurred_at": day, "quantity": quantity})
+        history_row = {
+            "occurred_at": row["occurred_at"],
+            "recorded_at": recorded_at,
+            "quantity": quantity,
+        }
+        histories["network"][(material_id, None)].append(history_row)
+        if warehouse_id:
+            histories["warehouse"][(material_id, warehouse_id)].append(history_row)
 
     parameters = {
         "evaluation_version": EVALUATION_VERSION,
-        "split": "fixed 90-day holdout; training issues must have occurred and been recorded in ARES by the cutoff",
+        "split": "three rolling origins 150, 120, and 90 days before as_of_date; training issues must have occurred and been recorded by each origin",
         "training_window_days": LOOKBACK_DAYS,
         "holdout_days": DEMAND_HOLDOUT_DAYS,
+        "rolling_origin_offsets_days": list(DEMAND_ROLLING_ORIGIN_OFFSETS),
+        "minimum_eligible_folds": DEMAND_ROLLING_MIN_FOLDS,
         "minimum_training_coverage_days": MIN_HISTORY_DAYS,
         "minimum_distinct_issue_dates": MIN_ISSUE_DAYS,
         "minimum_materials_for_aggregate_metrics": MIN_DEMAND_MATERIALS,
         "model": DEMAND_MODEL_VERSION,
-        "baseline": "weekly seasonal naive: repeat the final seven observed daily quantities",
+        "models": ["ARES random forest", "weekly seasonal naive", "28-day moving average"],
+        "baseline": "Weekly seasonal naive repeats the final seven observed daily quantities; moving average repeats the trailing 28-day mean.",
         "horizons_days": list(DEMAND_HORIZONS),
+        "scopes": ["network", "material_and_warehouse"],
     }
     fingerprint = _fingerprint({"model": DEMAND_MODEL_VERSION, "movements": canonical_movements})
-    material_results = []
-    for material_id, rows in histories.items():
-        training_history = [row for row in rows if row["occurred_at"] <= cutoff]
-        daily, start, issue_days = _series_for_material(training_history, cutoff)
-        coverage_days = (cutoff - start).days + 1 if start else 0
-        if daily is None or coverage_days < MIN_HISTORY_DAYS or issue_days < MIN_ISSUE_DAYS:
-            continue
-        forecast = _fit_and_forecast(daily)
-        if forecast is None:
-            continue
-        values = daily.to_numpy(dtype=float)
-        weekly_baseline = [float(values[-7 + index % 7]) for index in range(DEMAND_HOLDOUT_DAYS)]
-        actual_values = [
-            holdout_daily[(material_id, cutoff + timedelta(days=index))]
-            for index in range(1, DEMAND_HOLDOUT_DAYS + 1)
-        ]
-        material_results.append({
-            "model": [float(value) for value in forecast[:DEMAND_HOLDOUT_DAYS]],
-            "baseline": weekly_baseline,
-            "actual": actual_values,
-        })
-
-    metrics = {"readiness": {
-        "materials_with_eligible_training_history": len(material_results),
-        "issue_movement_rows_available_by_as_of_date": len(canonical_movements),
-        "training_cutoff_date": cutoff.isoformat(),
-    }}
-    if len(material_results) < MIN_DEMAND_MATERIALS:
-        metrics["readiness"]["reason"] = (
-            f"Need at least {MIN_DEMAND_MATERIALS} materials with {MIN_HISTORY_DAYS} training days and "
-            f"{MIN_ISSUE_DAYS} distinct dated issue days before the 90-day holdout."
-        )
-        return {
-            "status": "insufficient_data", "sample_count": len(material_results),
-            "holdout_start_date": cutoff + timedelta(days=1), "holdout_end_date": as_of_date,
-            "data_fingerprint": fingerprint, "parameters": parameters, "metrics": metrics,
-        }
-
-    horizons = {}
-    for horizon in DEMAND_HORIZONS:
-        model_actual, model_forecast, baseline_forecast = [], [], []
-        for result in material_results:
-            model_actual.append(sum(result["actual"][:horizon]))
-            model_forecast.append(sum(result["model"][:horizon]))
-            baseline_forecast.append(sum(result["baseline"][:horizon]))
-        model_metrics = _regression_metrics(model_actual, model_forecast)
-        baseline_metrics = _regression_metrics(model_actual, baseline_forecast)
-        horizons[str(horizon)] = {
-            "model": model_metrics,
-            "baseline": baseline_metrics,
-            "mae_improvement_percent_vs_weekly_seasonal_naive": _relative_improvement(
-                baseline_metrics["mae_units_per_material"], model_metrics["mae_units_per_material"]
-            ),
-        }
-    metrics.update({
-        "horizons": horizons,
-        "forecast_interpretation": "Metrics compare material-level cumulative demand over each horizon. They are out-of-time measurements for this dataset, not a guarantee of future accuracy.",
-        "coverage_limit": "Days without a recorded issue are treated as zero consumption; incomplete movement imports can bias both model and baseline metrics.",
-    })
-    return {
-        "status": "completed", "sample_count": len(material_results),
-        "holdout_start_date": cutoff + timedelta(days=1), "holdout_end_date": as_of_date,
-        "data_fingerprint": fingerprint, "parameters": parameters, "metrics": metrics,
+    observations = {
+        scope: {key: sorted(rows, key=lambda item: (item["occurred_at"], item["recorded_at"])) for key, rows in groups.items()}
+        for scope, groups in histories.items()
     }
+    cases_by_scope = {
+        scope: {horizon: {"actual": [], "model": [], "weekly": [], "moving_average": []} for horizon in DEMAND_HORIZONS}
+        for scope in histories
+    }
+    folds_by_scope = {scope: [] for scope in histories}
+    eligible_material_ids = {scope: set() for scope in histories}
+    fold_summaries = []
 
+    for offset in DEMAND_ROLLING_ORIGIN_OFFSETS:
+        origin = as_of_date - timedelta(days=offset)
+        fold_summary = {"origin_date": origin.isoformat(), "holdout_end_date": as_of_date.isoformat()}
+        for scope, groups in observations.items():
+            fold_cases = {horizon: {"actual": [], "model": [], "weekly": [], "moving_average": []} for horizon in DEMAND_HORIZONS}
+            eligible_keys = []
+            for key, rows in groups.items():
+                training_history = [
+                    row for row in rows
+                    if row["occurred_at"] <= origin and row["recorded_at"].date() <= origin
+                ]
+                daily, start, issue_days = _series_for_material(training_history, origin)
+                coverage_days = (origin - start).days + 1 if start else 0
+                if daily is None or coverage_days < MIN_HISTORY_DAYS or issue_days < MIN_ISSUE_DAYS:
+                    continue
+                forecast = _fit_and_forecast(daily)
+                if forecast is None:
+                    continue
+                values = daily.to_numpy(dtype=float)
+                weekly = [float(values[-7 + index % 7]) for index in range(DEMAND_HOLDOUT_DAYS)]
+                moving_average_value = float(np.mean(values[-28:]))
+                moving_average = [moving_average_value] * DEMAND_HOLDOUT_DAYS
+                eligible_keys.append(key)
+                eligible_material_ids[scope].add(key[0])
+                rows_by_day = defaultdict(float)
+                for row in rows:
+                    if origin < row["occurred_at"] <= as_of_date:
+                        rows_by_day[row["occurred_at"]] += float(row["quantity"])
+                for horizon in DEMAND_HORIZONS:
+                    actual_total = sum(
+                        rows_by_day[origin + timedelta(days=day)]
+                        for day in range(1, horizon + 1)
+                    )
+                    fold_cases[horizon]["actual"].append(actual_total)
+                    fold_cases[horizon]["model"].append(sum(forecast[:horizon]))
+                    fold_cases[horizon]["weekly"].append(sum(weekly[:horizon]))
+                    fold_cases[horizon]["moving_average"].append(sum(moving_average[:horizon]))
+
+            for horizon in DEMAND_HORIZONS:
+                for metric_name in fold_cases[horizon]:
+                    cases_by_scope[scope][horizon][metric_name].extend(fold_cases[horizon][metric_name])
+            folds_by_scope[scope].append({
+                "origin_date": origin.isoformat(),
+                "holdout_end_date": as_of_date.isoformat(),
+                "eligible_scope_count": len(eligible_keys),
+                "eligible_material_count": len({key[0] for key in eligible_keys}),
+                "horizons": {
+                    str(horizon): {
+                        "sample_count": len(fold_cases[horizon]["actual"]),
+                        "actual_total_units": round(sum(fold_cases[horizon]["actual"]), 2),
+                        "model_forecast_total_units": round(sum(fold_cases[horizon]["model"]), 2),
+                        "weekly_seasonal_naive_total_units": round(sum(fold_cases[horizon]["weekly"]), 2),
+                        "moving_average_total_units": round(sum(fold_cases[horizon]["moving_average"]), 2),
+                    }
+                    for horizon in DEMAND_HORIZONS
+                },
+            })
+            fold_summary[f"{scope}_eligible_materials"] = len({key[0] for key in eligible_keys})
+        fold_summaries.append(fold_summary)
+
+    scope_metrics = {}
+    for scope, fold_records in folds_by_scope.items():
+        horizons = {}
+        for horizon in DEMAND_HORIZONS:
+            cases = cases_by_scope[scope][horizon]
+            model_metrics = _regression_metrics(cases["actual"], cases["model"])
+            weekly_metrics = _regression_metrics(cases["actual"], cases["weekly"])
+            moving_metrics = _regression_metrics(cases["actual"], cases["moving_average"])
+            horizons[str(horizon)] = {
+                "model": model_metrics,
+                "baseline": weekly_metrics,
+                "baselines": {
+                    "weekly_seasonal_naive": weekly_metrics,
+                    "moving_average_28d": moving_metrics,
+                },
+                "mae_improvement_percent_vs_weekly_seasonal_naive": _relative_improvement(
+                    weekly_metrics["mae_units_per_material"], model_metrics["mae_units_per_material"]
+                ),
+                "mae_improvement_percent_vs_moving_average_28d": _relative_improvement(
+                    moving_metrics["mae_units_per_material"], model_metrics["mae_units_per_material"]
+                ),
+            }
+        eligible_folds = sum(1 for record in fold_records if record["eligible_scope_count"] > 0)
+        material_count = len(eligible_material_ids[scope])
+        completed = material_count >= MIN_DEMAND_MATERIALS and eligible_folds >= DEMAND_ROLLING_MIN_FOLDS
+        reason = None if completed else (
+            f"Need at least {MIN_DEMAND_MATERIALS} materials with {MIN_HISTORY_DAYS} training days and "
+            f"{MIN_ISSUE_DAYS} distinct issue dates in at least {DEMAND_ROLLING_MIN_FOLDS} rolling origins."
+        )
+        scope_metrics[scope] = {
+            "status": "completed" if completed else "insufficient_data",
+            "eligible_material_count": material_count,
+            "eligible_rolling_fold_count": eligible_folds,
+            "folds": fold_records,
+            "horizons": horizons,
+            "reason": reason,
+        }
+
+    network = scope_metrics["network"]
+    status_value = "completed" if network["status"] == "completed" else "insufficient_data"
+    readiness = {
+        "network_materials_with_eligible_training_history": network["eligible_material_count"],
+        "warehouse_materials_with_eligible_training_history": scope_metrics["warehouse"]["eligible_material_count"],
+        "issue_movement_rows_available_by_as_of_date": len(canonical_movements),
+        "rolling_origin_fold_count": len(DEMAND_ROLLING_ORIGIN_OFFSETS),
+        "minimum_eligible_folds": DEMAND_ROLLING_MIN_FOLDS,
+        "training_window_days": LOOKBACK_DAYS,
+        "minimum_training_coverage_days": MIN_HISTORY_DAYS,
+        "minimum_distinct_issue_dates": MIN_ISSUE_DAYS,
+        "training_cutoff_date": (as_of_date - timedelta(days=min(DEMAND_ROLLING_ORIGIN_OFFSETS))).isoformat(),
+        "reason": network["reason"],
+    }
+    metrics = {
+        "readiness": readiness,
+        "rolling_origin": {
+            "folds": fold_summaries,
+            "method": "Each fold trains only on issue records that occurred and were recorded by its origin, then evaluates the next 7, 30, and 90 calendar days.",
+        },
+        "scope_metrics": scope_metrics,
+        "horizons": network["horizons"],
+        "forecast_interpretation": "Metrics compare cumulative demand across material-fold samples for network and material/warehouse scopes. They are rolling-origin measurements for this dataset, not a guarantee of future accuracy.",
+        "coverage_limit": "Days without a recorded issue are treated as zero demand; incomplete movement imports can bias model and baseline metrics. The random-forest model remains active regardless of benchmark winner; evaluation does not change live forecast behavior.",
+    }
+    return {
+        "status": status_value,
+        "sample_count": network["eligible_material_count"],
+        "holdout_start_date": as_of_date - timedelta(days=max_offset) + timedelta(days=1),
+        "holdout_end_date": as_of_date,
+        "data_fingerprint": fingerprint,
+        "parameters": parameters,
+        "metrics": metrics,
+    }
 
 def run_predictive_evaluation(model_type, as_of_date=None, requested_by=None):
     """Create and persist an evaluation, including explicit insufficient/failed states."""

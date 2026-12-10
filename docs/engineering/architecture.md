@@ -31,7 +31,7 @@ Browser
 | `backend/supply_chain/serializers.py` | API input validation and JSON representation |
 | `backend/supply_chain/views.py` | REST endpoints, overview, health, and risk assessment handlers |
 | `backend/supply_chain/risk.py` | Explainable deterministic scoring and advisory recommendations |
-| `backend/supply_chain/demand_forecast.py` | Experimental per-material demand forecasts and advisory stock planning |
+| `backend/supply_chain/demand_forecast.py` | Experimental network- and warehouse-scoped demand forecasts and deterministic daily stock projections |
 | `backend/supply_chain/predictive_evaluation.py` | Chronological shipment/demand backtests, baseline comparisons, calibration diagnostics, and persisted evaluation runs |
 | `backend/supply_chain/predictive_evaluation_api.py` | Authenticated, rate-limited evaluation run and history endpoints |
 | `backend/supply_chain/outcome_tracking.py` | Persisted, deduplicated point-in-time shipment predictions and approver-visible outcome history |
@@ -80,7 +80,7 @@ The MVP receives data through its APIs, dashboard workflows, the demo seed comma
 - CSV onboarding: `GET /api/imports/templates/`, `GET /api/imports/`, `POST /api/imports/preview/`, and `POST /api/imports/<uuid>/commit/`.
 - External feed status: authenticated `GET /api/feeds/status/`.
 - Agentic APIs: authenticated `GET /api/ai/status/`, `/api/ai/tools/`, and `/api/ai/data-readiness/` report provider configuration, read-only tools, and measured data coverage. `POST /api/ai/executions/` runs a bounded specialist or sequential coordinator workflow when an external provider is explicitly enabled; per-user execution history and individual specialist/synthesis steps are available at `/api/ai/executions/` and `/api/ai/executions/<uuid>/`. The disruption-specific workflow is at `/api/ai/disruption-workflows/` and hands a human-selected recommendation into a provenance-linked response-plan draft. See the [agentic AI foundation guide](agentic-ai-foundation.md).
-- Predictive model evaluations: authenticated `GET/POST /api/models/evaluations/` and `GET /api/models/evaluations/<uuid>/` start, list, and inspect chronological holdout runs. The AI Control Center compares shipment-delay and demand-forecast metrics with saved transparent baselines; runs do not change live model behavior.
+- Predictive model evaluations: authenticated `GET/POST /api/models/evaluations/` and `GET /api/models/evaluations/<uuid>/` start, list, and inspect chronological runs. Demand evaluations compare the network and warehouse scopes across three rolling origins and two simple baselines. The AI Control Center and Demand Planning page display saved metrics; runs do not change live model behavior.
 - The dashboard API base defaults to `http://127.0.0.1:8000/api`; set `VITE_API_BASE_URL` to use another API address.
 
 See [backend/README.md](../../backend/README.md) for setup and endpoint details.

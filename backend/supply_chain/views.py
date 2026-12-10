@@ -9,7 +9,7 @@ from django.db.models import F, Q
 from django.db.utils import DatabaseError
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
-from rest_framework import mixins, status, viewsets
+from rest_framework import mixins, serializers, status, viewsets
 from rest_framework.decorators import action, api_view, authentication_classes, permission_classes
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.permissions import AllowAny
@@ -25,7 +25,7 @@ from .models import (
     SupplyChainLocation, WarehouseCapacity,
 )
 from .predictive_risk import predictive_risk_report
-from .demand_forecast import demand_forecast_report
+from .demand_forecast import HORIZONS, demand_forecast_report
 from .risk_workflow import assess_and_record, risk_calibration_report, risk_configuration
 from .action_execution import execute_action
 from .notifications import queue_action_notification, queue_plan_notification
@@ -795,7 +795,31 @@ def predictive_risk(request):
 
 @api_view(["GET"])
 def inventory_forecast(request):
-    return Response(demand_forecast_report())
+    class ForecastQuerySerializer(serializers.Serializer):
+        warehouse_id = serializers.UUIDField(required=False)
+        material_id = serializers.UUIDField(required=False)
+        horizon = serializers.ChoiceField(
+            choices=tuple((str(value), str(value)) for value in HORIZONS),
+            required=False,
+            default=str(HORIZONS[-1]),
+        )
+        include_projection = serializers.BooleanField(required=False, default=False)
+
+    query = ForecastQuerySerializer(data=request.query_params)
+    query.is_valid(raise_exception=True)
+    values = query.validated_data
+    warehouse_id = values.get("warehouse_id")
+    material_id = values.get("material_id")
+    if warehouse_id:
+        get_object_or_404(Warehouse, pk=warehouse_id)
+    if material_id:
+        get_object_or_404(Material, pk=material_id)
+    return Response(demand_forecast_report(
+        warehouse_id=warehouse_id,
+        material_id=material_id,
+        horizon=int(values["horizon"]),
+        include_projection=values["include_projection"],
+    ))
 
 
 @api_view(["GET"])

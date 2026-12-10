@@ -40,12 +40,13 @@ The probability diagnostics describe the selected holdout only. ARES does not fi
 
 ## Material-demand backtest
 
-- The final 90 days ending on `as_of_date` are reserved as an out-of-time holdout. Each per-material model is trained only on issue movements that occurred and were recorded in ARES by the day before that window, using up to 180 prior business days.
-- A material needs at least 60 calendar days of training history and 10 distinct issue dates. At least three eligible materials are required before the aggregate run is marked complete.
-- The model's cumulative demand totals at 7, 30, and 90 days are compared with a weekly seasonal-naive baseline that repeats the final seven training-day quantities.
-- Each horizon reports material count, actual and forecast units, MAE and RMSE per material, WAPE, mean bias, and MAE improvement over the baseline. If total actual consumption is zero, WAPE is `null` because its denominator is zero.
+- The evaluator runs three chronological rolling origins at 150, 120, and 90 days before `as_of_date`. At each origin, it trains on up to 180 calendar days and scores the following 7, 30, and 90 calendar days. Each horizon ends no later than `as_of_date`.
+- A material scope needs at least 60 calendar days of training history and 10 distinct issue dates. The network evaluation requires at least three eligible materials and at least two eligible origins to be marked complete. Network and material/warehouse scope results are reported separately; a scope without sufficient data remains `insufficient_data`.
+- The retained random-forest model is compared with two simple baselines: weekly seasonal naive (repeat the final seven daily quantities) and a 28-day moving average (repeat the trailing mean).
+- Each horizon reports cumulative actual and forecast units, MAE, RMSE, WAPE, mean bias, sample counts and MAE improvement against both baselines. Samples are material-origin pairs, so the same material can contribute at multiple origins. If total actual consumption is zero, WAPE is `null` because its denominator is zero.
+- Warehouse scopes use movements linked to that warehouse's inventory records. A movement without a warehouse contributes to the network scope only.
 
-Days without a dated issue are treated as zero demand. Backfilled movements recorded after the training cutoff are excluded from model training even when their business date is earlier; the data fingerprint includes record timestamps. Incomplete or unrepresentative movement history can make the model and the baseline look better or worse than real consumption. These metrics are historical measurements, not a guarantee of future accuracy or a calibrated confidence score.
+Days without a dated issue are treated as zero demand. Backfilled movements recorded after an origin are excluded from that origin's training data even when their business date is earlier; the data fingerprint includes record timestamps. Incomplete or unrepresentative movement history can make the model and baselines look better or worse than real consumption. These metrics are historical measurements, not a guarantee of future accuracy or a calibrated confidence score. Evaluation does not automatically select a new live model.
 
 ## Reproducibility and interpretation
 

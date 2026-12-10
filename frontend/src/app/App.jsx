@@ -30,6 +30,8 @@ function App() {
   const [feedStatus, setFeedStatus] = useState(null)
   const [riskData, setRiskData] = useState({ assessments: [], alerts: [], disruptions: [], outcomes: [], plans: [], policy: null, calibration: null, predictive: null, shipments: [] })
   const [demandData, setDemandData] = useState(null)
+  const demandFiltersRef = useRef({})
+  const demandRequestSequence = useRef(0)
   const [mapData, setMapData] = useState(null)
   const [digitalTwinData, setDigitalTwinData] = useState(null)
   const [records, setRecords] = useState([])
@@ -83,6 +85,36 @@ function App() {
     return () => setUnauthorizedHandler(null)
   }, [])
 
+  const loadDemandForecast = useCallback(async (filters = demandFiltersRef.current, signal) => {
+    demandFiltersRef.current = filters
+    const sequence = ++demandRequestSequence.current
+    const params = new URLSearchParams()
+    if (filters.warehouseId) params.set('warehouse_id', filters.warehouseId)
+    if (filters.materialId) params.set('material_id', filters.materialId)
+    if (filters.horizon) params.set('horizon', String(filters.horizon))
+    if (filters.materialId) params.set('include_projection', 'true')
+    const suffix = params.toString()
+    const result = await request(`/inventory/forecast/${suffix ? `?${suffix}` : ''}`, { signal })
+    if (sequence === demandRequestSequence.current) setDemandData(result)
+    return result
+  }, [])
+
+  const queryDemandForecast = useCallback(async (filters) => {
+    setLoading(true)
+    setError('')
+    try {
+      await loadDemandForecast(filters)
+      setRefreshState('connected')
+    } catch (requestError) {
+      if (requestError.name !== 'AbortError') {
+        setRefreshState('stale')
+        setError(requestError.message)
+      }
+    } finally {
+      setLoading(false)
+    }
+  }, [loadDemandForecast])
+
   const refresh = useCallback(async (signal, silent = false) => {
     setLoading(true)
     if (!silent) setError('')
@@ -128,7 +160,7 @@ function App() {
         setRecords([])
         setFeedStatus(null)
       } else if (section === 'demand-planning') {
-        setDemandData(await request('/inventory/forecast/', { signal }))
+        await loadDemandForecast(demandFiltersRef.current, signal)
         setRecords([])
         setFeedStatus(null)
       } else if (section === 'network-map') {
@@ -187,7 +219,7 @@ function App() {
     } finally {
       if (!signal?.aborted) setLoading(false)
     }
-  }, [section, auth?.is_approver])
+  }, [section, auth?.is_approver, loadDemandForecast])
 
   useEffect(() => {
     if (!auth || authInitializing) return undefined
@@ -654,7 +686,7 @@ function App() {
             : section === 'risk-intelligence'
               ? <RiskIntelligencePage data={riskData} loading={loading} canReview={Boolean(auth.is_approver)} onSubmitOutcome={saveRiskOutcome} onVerifyDelivery={verifyShipmentDelivery} onCapturePrediction={captureShipmentPrediction} onOpenResponsePlan={setSelectedPlan} savingId={busyId} />
             : section === 'demand-planning'
-              ? <DemandPlanningPage data={demandData} loading={loading} />
+              ? <DemandPlanningPage data={demandData} loading={loading} onQueryChange={queryDemandForecast} />
             : section === 'network-map'
               ? <Suspense fallback={<LoadingState />}><NetworkMapPage data={mapData} loading={loading} onNavigate={navigate} /></Suspense>
               : section === 'intelligence-center'
