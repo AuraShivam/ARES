@@ -18,8 +18,19 @@ from .models import (
     PurchaseOrder,
     PurchaseOrderLine,
     Shipment,
+    ShipmentLine,
+    ShipmentMilestone,
+    ShipmentQualityRecord,
     Supplier,
+    SupplierCapacity,
+    SupplierContract,
+    SupplierMaterial,
+    SupplierQuote,
+    SupplyChainLocation,
     Warehouse,
+    WarehouseCapacity,
+    Carrier,
+    DistributionDestination,
 )
 from .predictive_risk import MIN_ROWS_PER_CLASS, MIN_TRAINING_ROWS, MIN_LATE_ROWS_FOR_DURATION
 
@@ -46,6 +57,33 @@ def build_agent_data_readiness(today=None):
     purchase_order_lines = PurchaseOrderLine.objects.count()
     shipments = Shipment.objects.count()
     disruptions = Disruption.objects.count()
+    now = timezone.now()
+    qualified_supplier_material_pairs = SupplierMaterial.objects.filter(active=True, compatible=True).count()
+    verified_supplier_material_pairs = SupplierMaterial.objects.filter(
+        active=True, compatible=True, verified_at__isnull=False, verified_at__lte=now,
+    ).filter(Q(effective_from__isnull=True) | Q(effective_from__lte=today)).filter(
+        Q(effective_until__isnull=True) | Q(effective_until__gte=today)
+    ).count()
+    current_supplier_capacity_records = SupplierCapacity.objects.filter(
+        available_quantity__isnull=False, verified_at__isnull=False, verified_at__lte=now,
+    ).filter(Q(effective_at__isnull=True) | Q(effective_at__lte=now)).filter(
+        Q(expires_at__isnull=True) | Q(expires_at__gte=now)
+    ).count()
+    current_supplier_quotes = SupplierQuote.objects.filter(
+        verified_at__isnull=False, verified_at__lte=now, quoted_at__lte=now,
+    ).filter(Q(valid_until__isnull=True) | Q(valid_until__gte=now)).count()
+    current_supplier_contracts = SupplierContract.objects.filter(
+        active=True, verified_at__isnull=False, verified_at__lte=now,
+    ).filter(Q(valid_from__isnull=True) | Q(valid_from__lte=today)).filter(
+        Q(valid_until__isnull=True) | Q(valid_until__gte=today)
+    ).count()
+    shipment_allocations = ShipmentLine.objects.count()
+    shipment_milestones = ShipmentMilestone.objects.count()
+    shipment_quality_records = ShipmentQualityRecord.objects.count()
+    warehouse_capacity_records = WarehouseCapacity.objects.count()
+    carriers = Carrier.objects.count()
+    distribution_destinations = DistributionDestination.objects.count()
+    normalized_locations = SupplyChainLocation.objects.count()
 
     issue_profiles = InventoryMovement.objects.filter(
         movement_type="issue",
@@ -99,7 +137,9 @@ def build_agent_data_readiness(today=None):
 
     source_tracked_models = (
         Supplier, Material, Warehouse, Inventory, InventoryMovement,
-        PurchaseOrder, Shipment, Disruption,
+        PurchaseOrder, Shipment, Disruption, SupplyChainLocation, SupplierMaterial,
+        SupplierCapacity, SupplierQuote, SupplierContract, WarehouseCapacity,
+        DistributionDestination, Carrier, ShipmentLine, ShipmentMilestone, ShipmentQualityRecord,
     )
     source_tracked_total = sum(model.objects.count() for model in source_tracked_models)
     records_with_source = sum(
@@ -110,19 +150,39 @@ def build_agent_data_readiness(today=None):
     active_feed_events = 0
     # Expired-event filtering is datetime-based; retain alerts without an expiry.
     if feed:
-        now = timezone.now()
         active_feed_events = ExternalFeedEvent.objects.filter(
             feed=feed,
             lifecycle="active",
         ).filter(Q(expires_at__isnull=True) | Q(expires_at__gte=now)).count()
 
-    supplier_coordinates = Supplier.objects.filter(latitude__isnull=False, longitude__isnull=False).count()
-    warehouse_coordinates = Warehouse.objects.filter(latitude__isnull=False, longitude__isnull=False).count()
+    supplier_coordinates = Supplier.objects.filter(
+        Q(latitude__isnull=False, longitude__isnull=False)
+        | Q(location_record__latitude__isnull=False, location_record__longitude__isnull=False)
+    ).count()
+    warehouse_coordinates = Warehouse.objects.filter(
+        Q(latitude__isnull=False, longitude__isnull=False)
+        | Q(location_record__latitude__isnull=False, location_record__longitude__isnull=False)
+    ).count()
+    shipment_origins_with_coordinates = (
+        Q(origin_latitude__isnull=False, origin_longitude__isnull=False)
+        | Q(origin_warehouse__latitude__isnull=False, origin_warehouse__longitude__isnull=False)
+        | Q(origin_warehouse__location_record__latitude__isnull=False,
+            origin_warehouse__location_record__longitude__isnull=False)
+    )
+    shipment_destinations_with_coordinates = (
+        Q(destination_latitude__isnull=False, destination_longitude__isnull=False)
+        | Q(destination_warehouse__latitude__isnull=False, destination_warehouse__longitude__isnull=False)
+        | Q(destination_warehouse__location_record__latitude__isnull=False,
+            destination_warehouse__location_record__longitude__isnull=False)
+        | Q(destination_record__location_record__latitude__isnull=False,
+            destination_record__location_record__longitude__isnull=False)
+    )
     shipment_endpoint_pairs = Shipment.objects.filter(
-        origin_latitude__isnull=False,
-        origin_longitude__isnull=False,
-        destination_latitude__isnull=False,
-        destination_longitude__isnull=False,
+        shipment_origins_with_coordinates & shipment_destinations_with_coordinates
+    ).count()
+    shipments_with_route_geometry = Shipment.objects.exclude(route_geometry__isnull=True).count()
+    source_attributed_route_geometry = Shipment.objects.exclude(route_geometry__isnull=True).exclude(
+        route_geometry_source=""
     ).count()
     active_disruptions = Disruption.objects.exclude(status="resolved").count()
     materials_with_inventory = Inventory.objects.values("material_id").distinct().count()
@@ -149,6 +209,17 @@ def build_agent_data_readiness(today=None):
             "purchase_orders": purchase_orders,
             "purchase_order_lines": purchase_order_lines,
             "shipments": shipments,
+            "shipment_allocations": shipment_allocations,
+            "shipment_milestones": shipment_milestones,
+            "shipment_quality_records": shipment_quality_records,
+            "carriers": carriers,
+            "distribution_destinations": distribution_destinations,
+            "normalized_locations": normalized_locations,
+            "supplier_material_qualifications": qualified_supplier_material_pairs,
+            "supplier_capacity_records": SupplierCapacity.objects.count(),
+            "supplier_quotes": SupplierQuote.objects.count(),
+            "supplier_contracts": SupplierContract.objects.count(),
+            "warehouse_capacity_records": warehouse_capacity_records,
             "disruptions": disruptions,
         },
         "capabilities": {
@@ -191,16 +262,27 @@ def build_agent_data_readiness(today=None):
             },
             "supplier_intelligence": {
                 "status": "limited" if supplier_available else "blocked",
-                "implementation": "partial_data_only",
+                "implementation": "qualification_capacity_quote_contract_models_and_evaluation_api_available",
                 "evidence": {
                     "suppliers": suppliers,
                     "suppliers_with_verified_delivery_history": len(supplier_ids_with_history),
                     "materials_with_preferred_supplier": material_supplier_count,
                     "materials_without_preferred_supplier": materials_without_preferred_supplier,
-                    "qualified_supplier_material_pairs": None,
-                    "supplier_capacity_records": None,
+                    "qualified_supplier_material_pairs": qualified_supplier_material_pairs,
+                    "verified_current_supplier_material_pairs": verified_supplier_material_pairs,
+                    "supplier_capacity_records": SupplierCapacity.objects.count(),
+                    "current_verified_supplier_capacity_records": current_supplier_capacity_records,
+                    "supplier_quote_records": SupplierQuote.objects.count(),
+                    "current_verified_supplier_quotes": current_supplier_quotes,
+                    "supplier_contract_records": SupplierContract.objects.count(),
+                    "current_verified_active_contracts": current_supplier_contracts,
+                    "evaluation_api_available": True,
                 },
-                "limitations": ["ARES stores preferred suppliers but not a qualified alternative-supplier catalog, material capacity, or supplier quote catalog."],
+                "limitations": [
+                    "Capacity, quotes, contracts, and compatibility count as confirmed only when current and explicitly approver-verified.",
+                    "Alternative rankings are advisory and do not create, approve, or execute procurement orders.",
+                    "The current AI supplier specialist still reads its existing supplier/history tools; it is not yet wired to the new evaluation API.",
+                ],
             },
             "inventory_intelligence": {
                 "status": "ready" if inventory_records and materials > 0 and materials_with_inventory == materials and forecast_ready_materials == materials else "limited" if inventory_records else "blocked",
@@ -222,10 +304,11 @@ def build_agent_data_readiness(today=None):
                     "active_shipments": active_shipments.count(),
                     "active_shipments_with_eta": active_shipments.filter(eta__isnull=False).count(),
                     "shipments_with_both_endpoint_coordinates": shipment_endpoint_pairs,
-                    "verified_route_geometry_records": None,
+                    "shipments_with_recorded_route_geometry": shipments_with_route_geometry,
+                    "shipments_with_source_attributed_route_geometry": source_attributed_route_geometry,
                     "route_alternatives_available": False,
                 },
-                "limitations": ["No carrier tracking feed, verified route geometry, live traffic, or route alternative provider is modeled."],
+                "limitations": ["Route geometry is optional, source-attributed operator data; no external route validation/provider, live carrier tracking, live traffic, or route-alternative provider is available."],
             },
             "procurement_intelligence": {
                 "status": "limited" if procurement_available else "blocked",
@@ -235,8 +318,9 @@ def build_agent_data_readiness(today=None):
                     "active_purchase_orders": open_purchase_orders,
                     "purchase_order_lines": purchase_order_lines,
                     "materials_without_preferred_supplier": materials_without_preferred_supplier,
+                    "current_verified_supplier_quotes": current_supplier_quotes,
                 },
-                "limitations": ["Recorded purchase prices are historical order values, not current alternative-supplier quotes."],
+                "limitations": ["Historical PO prices remain historical; only verified current supplier quote or contract records represent current pricing, and no currency conversion is applied."],
             },
             "disaster_intelligence": {
                 "status": "ready" if gdacs_ready else "limited" if feed else "blocked",
@@ -288,8 +372,8 @@ def build_agent_data_readiness(today=None):
             "events_seen_last_sync": feed.events_seen if feed else 0,
         }],
         "data_model_gaps": [
-            "Qualified supplier-to-material capability, capacity, contract, and current quote records are not modeled.",
-            "Verified shipment route geometry and live carrier tracking are not available.",
+            "The AI supplier specialist does not yet call the alternative evaluation API or inspect capacity, quote, and contract records.",
+            "Shipment routes may be recorded with source attribution, but there is no external route validation/provider, live carrier tracking, or live traffic feed.",
             "Customer/order demand and production schedules are not represented as dedicated entities.",
             "Only approver-verified shipment outcomes and dated inventory issue movements are eligible training evidence.",
         ],

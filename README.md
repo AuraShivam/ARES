@@ -7,6 +7,7 @@ ARES is a standalone project. It does not require SAP or a direct connection to 
 ## What ARES does
 
 - **Maintains supply-chain records:** suppliers, materials, warehouses, inventory balances and movements, purchase orders and lines, shipments, and disruptions.
+- **Evaluates supplier and logistics options:** record qualified supplier/material relationships, verified capacity, quotes and contracts; rank alternatives with transparent eligibility, delivery-history, lead-time, price, and linked-disruption evidence. Shipment allocations, milestones, carriers, destinations, quality inspections, and warehouse capacity are optional, source-backed records; missing information stays unknown.
 - **Shows operational status:** the overview summarizes inventory, shipments, active alerts, and open disruptions. Searchable record pages support sorting and CSV export.
 - **Maps network activity:** the World map plots endpoint connectors and optional source-attributed shipment paths, plus active GDACS points and validated source polygons with alert metadata. A direct connector is not a carrier route, and GDACS hazard presence alone does not establish a supplier or shipment impact.
 - **Explores a supply-chain digital twin:** a live graph connects suppliers, materials, warehouses, purchase orders, shipments, and disruptions from PostgreSQL records. Its geographic view uses recorded coordinates and current GDACS source geometry; missing coordinates remain visibly unavailable.
@@ -93,6 +94,7 @@ For the rationale behind these boundaries, what belongs in each area, and how to
 - [Supply-chain digital twin](docs/engineering/digital-twin.md)
 - [Backend setup and API reference](backend/README.md)
 - [Shipment and disruption risk intelligence](docs/product/risk-intelligence.md)
+- [Supplier and logistics intelligence](docs/product/supplier-logistics-intelligence.md)
 - [Demand forecasting and inventory planning](docs/product/demand-forecasting.md)
 - [CSV imports and external data](docs/product/data-imports.md)
 - [Response plans and approvals](docs/product/response-plans.md)

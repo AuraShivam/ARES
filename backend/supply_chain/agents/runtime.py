@@ -79,7 +79,7 @@ Return only the requested structured result. Cite exact evidence references retu
 
 AGENT_FOCUS = {
     "risk_intelligence": "Focus on recorded disruption and risk evidence. Report the stored deterministic score when available; do not calculate a substitute score.",
-    "supplier_intelligence": "Focus on supplier records and verified delivery history. ARES does not yet store qualified alternate-supplier capacity or live quotes.",
+    "supplier_intelligence": "Focus on supplier records and verified delivery history. Qualification, capacity, quote, and contract records plus an alternative-evaluation API exist; use them only when returned by an available tool. The current specialist tools do not yet call that API.",
     "inventory_intelligence": "Focus on current balances and recorded demand readiness. Do not infer future demand from stock balance alone.",
     "logistics_intelligence": "Focus on recorded shipment and disruption data. Do not invent route geometry, tracking, traffic, or alternate ETAs.",
     "procurement_intelligence": "Focus on recorded purchase orders, supplier records, and inventory evidence. Propose options only; never claim a purchase order was created or approved.",

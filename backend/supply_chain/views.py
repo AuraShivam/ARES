@@ -19,7 +19,10 @@ from .models import (
     AuditEvent, Disruption, ExternalFeed, ExternalFeedEvent, Inventory, InventoryMovement, Material, PurchaseOrder,
     NotificationDelivery, PurchaseOrderLine, ResponseAction, ResponsePlan,
     ResponseActionExecution, RiskAlert, RiskAssessmentSnapshot, RiskOutcome,
-    ResponsePlanEffectivenessReview, Shipment, Supplier, Warehouse,
+    ResponsePlanEffectivenessReview, Shipment, Supplier, Warehouse, Carrier,
+    DistributionDestination, ShipmentLine, ShipmentMilestone, ShipmentQualityRecord,
+    SupplierCapacity, SupplierContract, SupplierMaterial, SupplierQuote,
+    SupplyChainLocation, WarehouseCapacity,
 )
 from .predictive_risk import predictive_risk_report
 from .demand_forecast import demand_forecast_report
@@ -38,10 +41,16 @@ from .serializers import (
     ResponsePlanEffectivenessRequestSerializer, ResponsePlanEffectivenessReviewSerializer,
     ReviewNotesSerializer,
     ShipmentSerializer, SupplierSerializer, WarehouseSerializer,
+    CarrierSerializer, DistributionDestinationSerializer, ShipmentLineSerializer,
+    ShipmentMilestoneSerializer, ShipmentQualityRecordSerializer,
+    SupplierCapacitySerializer, SupplierContractSerializer, SupplierEvaluationQuerySerializer,
+    SupplierMaterialSerializer, SupplierQuoteSerializer, SupplyChainLocationSerializer,
+    WarehouseCapacitySerializer,
 )
 from .permissions import IsSupplyChainApprover
 from .gdacs_feed import FEED_KEY
 from .geospatial import MAX_EVENT_GEOMETRY_POSITIONS, MAX_ROUTE_GEOMETRY_POSITIONS, normalize_geojson_geometry
+from .supplier_intelligence import carrier_performance, evaluate_supplier_alternatives, supplier_performance
 
 logger = logging.getLogger("ares.api")
 MAX_MAP_SHIPMENTS = 2000
@@ -106,8 +115,50 @@ class AuditedModelViewSet(AuditMixin, viewsets.ModelViewSet):
 
 
 class SupplierViewSet(AuditedModelViewSet):
-    queryset = Supplier.objects.all()
+    queryset = Supplier.objects.select_related("location_record").all()
     serializer_class = SupplierSerializer
+
+    @action(detail=True, methods=["get"], url_path="performance")
+    def performance(self, request, pk=None):
+        return Response(supplier_performance(self.get_object()))
+
+    @action(detail=False, methods=["get"], url_path="evaluate")
+    def evaluate(self, request):
+        query = SupplierEvaluationQuerySerializer(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        values = query.validated_data
+        material = get_object_or_404(Material, pk=values["material_id"])
+        warehouse = get_object_or_404(Warehouse, pk=values["warehouse_id"]) if values.get("warehouse_id") else None
+        result = evaluate_supplier_alternatives(
+            material=material, quantity=values["quantity"], warehouse=warehouse,
+            currency=values["currency"],
+        )
+        return Response(result)
+
+
+class SupplyChainLocationViewSet(AuditedModelViewSet):
+    queryset = SupplyChainLocation.objects.all()
+    serializer_class = SupplyChainLocationSerializer
+
+
+class SupplierMaterialViewSet(AuditedModelViewSet):
+    queryset = SupplierMaterial.objects.select_related("supplier", "material").all()
+    serializer_class = SupplierMaterialSerializer
+
+
+class SupplierCapacityViewSet(AuditedModelViewSet):
+    queryset = SupplierCapacity.objects.select_related("supplier", "material").all()
+    serializer_class = SupplierCapacitySerializer
+
+
+class SupplierQuoteViewSet(AuditedModelViewSet):
+    queryset = SupplierQuote.objects.select_related("supplier", "material").all()
+    serializer_class = SupplierQuoteSerializer
+
+
+class SupplierContractViewSet(AuditedModelViewSet):
+    queryset = SupplierContract.objects.select_related("supplier", "material").all()
+    serializer_class = SupplierContractSerializer
 
 
 class MaterialViewSet(AuditedModelViewSet):
@@ -116,8 +167,27 @@ class MaterialViewSet(AuditedModelViewSet):
 
 
 class WarehouseViewSet(AuditedModelViewSet):
-    queryset = Warehouse.objects.all()
+    queryset = Warehouse.objects.select_related("location_record").all()
     serializer_class = WarehouseSerializer
+
+
+class WarehouseCapacityViewSet(AuditedModelViewSet):
+    queryset = WarehouseCapacity.objects.select_related("warehouse", "material").all()
+    serializer_class = WarehouseCapacitySerializer
+
+
+class DistributionDestinationViewSet(AuditedModelViewSet):
+    queryset = DistributionDestination.objects.select_related("location_record").all()
+    serializer_class = DistributionDestinationSerializer
+
+
+class CarrierViewSet(AuditedModelViewSet):
+    queryset = Carrier.objects.all()
+    serializer_class = CarrierSerializer
+
+    @action(detail=True, methods=["get"], url_path="performance")
+    def performance(self, request, pk=None):
+        return Response(carrier_performance(self.get_object()))
 
 
 class InventoryViewSet(AuditedModelViewSet):
@@ -128,6 +198,11 @@ class InventoryViewSet(AuditedModelViewSet):
 class PurchaseOrderViewSet(AuditedModelViewSet):
     queryset = PurchaseOrder.objects.select_related("supplier", "material").prefetch_related("lines__material").all()
     serializer_class = PurchaseOrderSerializer
+
+    def perform_destroy(self, instance):
+        if instance.lines.filter(shipment_allocations__isnull=False).exists() or instance.shipments.filter(milestones__isnull=False).exists():
+            raise ValidationError({"detail": "Retain this purchase order while shipment allocations or milestones are linked."})
+        super().perform_destroy(instance)
 
 
 class PurchaseOrderLineViewSet(viewsets.ReadOnlyModelViewSet):
@@ -142,8 +217,15 @@ class InventoryMovementViewSet(AuditMixin, mixins.CreateModelMixin, mixins.ListM
 
 
 class ShipmentViewSet(AuditedModelViewSet):
-    queryset = Shipment.objects.select_related("purchase_order").all()
+    queryset = Shipment.objects.select_related(
+        "purchase_order", "origin_warehouse", "destination_warehouse", "destination_record", "carrier_record"
+    ).prefetch_related("lines__purchase_order_line__material", "milestones").all()
     serializer_class = ShipmentSerializer
+
+    def perform_destroy(self, instance):
+        if instance.lines.exists() or instance.milestones.exists():
+            raise ValidationError({"detail": "Remove or retain linked shipment allocations and milestones before deleting this shipment."})
+        super().perform_destroy(instance)
 
     @action(
         detail=True,
@@ -188,6 +270,49 @@ class ShipmentViewSet(AuditedModelViewSet):
         ])
         self._audit(shipment, "update", before=before, after=self._snapshot(shipment))
         return Response(self.get_serializer(shipment).data)
+
+
+class ShipmentLineViewSet(AuditedModelViewSet):
+    queryset = ShipmentLine.objects.select_related(
+        "shipment", "purchase_order_line__purchase_order", "purchase_order_line__material"
+    ).prefetch_related("quality_records").all()
+    serializer_class = ShipmentLineSerializer
+
+    def perform_destroy(self, instance):
+        if instance.quality_records.exists():
+            raise ValidationError({"detail": "Retain this shipment allocation while quality inspection records are linked."})
+        super().perform_destroy(instance)
+
+
+class ShipmentMilestoneViewSet(AuditedModelViewSet):
+    queryset = ShipmentMilestone.objects.select_related("shipment").all()
+    serializer_class = ShipmentMilestoneSerializer
+
+    def create(self, request, *args, **kwargs):
+        response = super().create(request, *args, **kwargs)
+        if getattr(self, "idempotent_replay", False):
+            response.status_code = status.HTTP_200_OK
+        return response
+
+    @transaction.atomic
+    def perform_create(self, serializer):
+        instance = serializer.save()
+        self.idempotent_replay = serializer.idempotent_replay
+        if not self.idempotent_replay:
+            self._audit(instance, "create", after=self._snapshot(instance))
+
+
+class ShipmentQualityRecordViewSet(AuditedModelViewSet):
+    queryset = ShipmentQualityRecord.objects.select_related(
+        "shipment_line__shipment__purchase_order__supplier", "shipment_line__purchase_order_line__material"
+    ).all()
+    serializer_class = ShipmentQualityRecordSerializer
+    permission_classes = [IsSupplyChainApprover]
+
+    @transaction.atomic
+    def perform_create(self, serializer):
+        instance = serializer.save(verified_by=_reviewer_identity(self.request.user))
+        self._audit(instance, "create", after=self._snapshot(instance))
 
 
 class DisruptionViewSet(AuditedModelViewSet):

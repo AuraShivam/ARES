@@ -26,6 +26,28 @@ class SourceTrackedModel(TimestampedModel):
         abstract = True
 
 
+class SupplyChainLocation(SourceTrackedModel):
+    """A normalized, source-attributed physical location; coordinates stay optional."""
+    name = models.CharField(max_length=180)
+    address = models.CharField(max_length=240, blank=True)
+    city = models.CharField(max_length=120, blank=True)
+    region = models.CharField(max_length=100, blank=True)
+    country = models.CharField(max_length=80, blank=True)
+    latitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True, validators=[MinValueValidator(-90), MaxValueValidator(90)])
+    longitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True, validators=[MinValueValidator(-180), MaxValueValidator(180)])
+    verified_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [models.CheckConstraint(
+            condition=(Q(latitude__isnull=True, longitude__isnull=True) | Q(latitude__isnull=False, longitude__isnull=False)),
+            name="supply_location_coordinate_pair",
+        )]
+
+    def __str__(self):
+        return self.name
+
+
 class Supplier(SourceTrackedModel):
     name = models.CharField(max_length=180)
     code = models.CharField(max_length=40, unique=True)
@@ -33,6 +55,7 @@ class Supplier(SourceTrackedModel):
     region = models.CharField(max_length=100, blank=True)
     latitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True, validators=[MinValueValidator(-90), MaxValueValidator(90)])
     longitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True, validators=[MinValueValidator(-180), MaxValueValidator(180)])
+    location_record = models.ForeignKey(SupplyChainLocation, null=True, blank=True, on_delete=models.SET_NULL, related_name="suppliers")
     risk_score = models.PositiveSmallIntegerField(default=20, validators=[MaxValueValidator(100)])
     lead_time_days = models.PositiveSmallIntegerField(default=14)
     status = models.CharField(max_length=20, choices=[("active", "Active"), ("watch", "Watch"), ("blocked", "Blocked")], default="active")
@@ -63,6 +86,85 @@ class Material(SourceTrackedModel):
         return f"{self.sku} — {self.name}"
 
 
+class SupplierMaterial(SourceTrackedModel):
+    supplier = models.ForeignKey(Supplier, on_delete=models.PROTECT, related_name="material_qualifications")
+    material = models.ForeignKey(Material, on_delete=models.PROTECT, related_name="supplier_qualifications")
+    compatible = models.BooleanField(default=True)
+    active = models.BooleanField(default=True)
+    minimum_order_quantity = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True, validators=[MinValueValidator(0)])
+    maximum_order_quantity = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True, validators=[MinValueValidator(0)])
+    lead_time_days = models.PositiveSmallIntegerField(null=True, blank=True)
+    effective_from = models.DateField(null=True, blank=True)
+    effective_until = models.DateField(null=True, blank=True)
+    verified_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["supplier__name", "material__sku"]
+        constraints = [
+            models.UniqueConstraint(fields=["supplier", "material"], name="unique_supplier_material_qualification"),
+            models.CheckConstraint(condition=Q(maximum_order_quantity__isnull=True) | Q(minimum_order_quantity__isnull=True) | Q(maximum_order_quantity__gte=models.F("minimum_order_quantity")), name="supplier_material_max_gte_min"),
+            models.CheckConstraint(condition=Q(effective_from__isnull=True) | Q(effective_until__isnull=True) | Q(effective_until__gte=models.F("effective_from")), name="supplier_material_validity_order"),
+        ]
+
+
+class SupplierCapacity(SourceTrackedModel):
+    supplier = models.ForeignKey(Supplier, on_delete=models.PROTECT, related_name="capacity_records")
+    material = models.ForeignKey(Material, on_delete=models.PROTECT, related_name="supplier_capacity_records")
+    available_quantity = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True, validators=[MinValueValidator(0)])
+    reserved_quantity = models.DecimalField(max_digits=14, decimal_places=2, default=0, validators=[MinValueValidator(0)])
+    unit = models.CharField(max_length=20, blank=True)
+    effective_at = models.DateTimeField(null=True, blank=True)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    verified_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-verified_at", "-created_at"]
+        constraints = [
+            models.CheckConstraint(condition=Q(available_quantity__isnull=True) | Q(reserved_quantity__lte=models.F("available_quantity")), name="supplier_capacity_reserved_lte_available"),
+            models.CheckConstraint(condition=Q(expires_at__isnull=True) | Q(effective_at__isnull=True) | Q(expires_at__gte=models.F("effective_at")), name="supplier_capacity_validity_order"),
+        ]
+
+
+class SupplierQuote(SourceTrackedModel):
+    supplier = models.ForeignKey(Supplier, on_delete=models.PROTECT, related_name="quotes")
+    material = models.ForeignKey(Material, on_delete=models.PROTECT, related_name="supplier_quotes")
+    unit_price = models.DecimalField(max_digits=14, decimal_places=4, validators=[MinValueValidator(0)])
+    currency = models.CharField(max_length=3, default="USD")
+    minimum_order_quantity = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True, validators=[MinValueValidator(0)])
+    quoted_at = models.DateTimeField()
+    valid_until = models.DateTimeField(null=True, blank=True)
+    additional_charges = models.DecimalField(max_digits=14, decimal_places=2, default=0, validators=[MinValueValidator(0)])
+    verified_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-quoted_at"]
+        constraints = [models.CheckConstraint(condition=Q(valid_until__isnull=True) | Q(valid_until__gte=models.F("quoted_at")), name="supplier_quote_validity_order")]
+
+
+class SupplierContract(SourceTrackedModel):
+    supplier = models.ForeignKey(Supplier, on_delete=models.PROTECT, related_name="contracts")
+    material = models.ForeignKey(Material, null=True, blank=True, on_delete=models.PROTECT, related_name="supplier_contracts")
+    contract_reference = models.CharField(max_length=120)
+    valid_from = models.DateField(null=True, blank=True)
+    valid_until = models.DateField(null=True, blank=True)
+    minimum_order_quantity = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True, validators=[MinValueValidator(0)])
+    maximum_order_quantity = models.DecimalField(max_digits=14, decimal_places=2, null=True, blank=True, validators=[MinValueValidator(0)])
+    agreed_unit_price = models.DecimalField(max_digits=14, decimal_places=4, null=True, blank=True, validators=[MinValueValidator(0)])
+    currency = models.CharField(max_length=3, blank=True)
+    delivery_conditions = models.TextField(blank=True)
+    procurement_restrictions = models.TextField(blank=True)
+    active = models.BooleanField(default=True)
+    verified_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["supplier__name", "contract_reference"]
+        constraints = [
+            models.UniqueConstraint(fields=["supplier", "contract_reference"], name="unique_supplier_contract_reference"),
+            models.CheckConstraint(condition=Q(maximum_order_quantity__isnull=True) | Q(minimum_order_quantity__isnull=True) | Q(maximum_order_quantity__gte=models.F("minimum_order_quantity")), name="supplier_contract_max_gte_min"),
+            models.CheckConstraint(condition=Q(valid_from__isnull=True) | Q(valid_until__isnull=True) | Q(valid_until__gte=models.F("valid_from")), name="supplier_contract_validity_order"),
+        ]
+
+
 class Warehouse(SourceTrackedModel):
     code = models.CharField(max_length=40, unique=True)
     name = models.CharField(max_length=160)
@@ -70,6 +172,7 @@ class Warehouse(SourceTrackedModel):
     country = models.CharField(max_length=80, blank=True)
     latitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True, validators=[MinValueValidator(-90), MaxValueValidator(90)])
     longitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True, validators=[MinValueValidator(-180), MaxValueValidator(180)])
+    location_record = models.ForeignKey(SupplyChainLocation, null=True, blank=True, on_delete=models.SET_NULL, related_name="warehouses")
     warehouse_type = models.CharField(max_length=20, choices=[("distribution", "Distribution center"), ("factory", "Factory"), ("supplier", "Supplier site"), ("other", "Other")], default="distribution")
     active = models.BooleanField(default=True)
 
@@ -82,6 +185,50 @@ class Warehouse(SourceTrackedModel):
 
     def __str__(self):
         return f"{self.code} — {self.name}"
+
+
+class WarehouseCapacity(SourceTrackedModel):
+    warehouse = models.ForeignKey(Warehouse, on_delete=models.PROTECT, related_name="capacity_records")
+    material = models.ForeignKey(Material, null=True, blank=True, on_delete=models.PROTECT, related_name="warehouse_capacity_records")
+    capacity_quantity = models.DecimalField(max_digits=14, decimal_places=2, validators=[MinValueValidator(0)])
+    reserved_quantity = models.DecimalField(max_digits=14, decimal_places=2, default=0, validators=[MinValueValidator(0)])
+    unit = models.CharField(max_length=20, blank=True)
+    effective_at = models.DateTimeField(null=True, blank=True)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    verified_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["warehouse__name", "-verified_at"]
+        constraints = [
+            models.CheckConstraint(condition=Q(reserved_quantity__lte=models.F("capacity_quantity")), name="warehouse_capacity_reserved_lte_total"),
+            models.CheckConstraint(condition=Q(expires_at__isnull=True) | Q(effective_at__isnull=True) | Q(expires_at__gte=models.F("effective_at")), name="warehouse_capacity_validity_order"),
+        ]
+
+
+class DistributionDestination(SourceTrackedModel):
+    code = models.CharField(max_length=40, unique=True)
+    name = models.CharField(max_length=180)
+    destination_type = models.CharField(max_length=40, blank=True)
+    location_record = models.ForeignKey(SupplyChainLocation, null=True, blank=True, on_delete=models.SET_NULL, related_name="destinations")
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["name"]
+
+
+class Carrier(SourceTrackedModel):
+    name = models.CharField(max_length=180)
+    identifier = models.CharField(max_length=80, blank=True)
+    contact_name = models.CharField(max_length=120, blank=True)
+    contact_email = models.EmailField(blank=True)
+    contact_phone = models.CharField(max_length=40, blank=True)
+    service_type = models.CharField(max_length=80, blank=True)
+    active = models.BooleanField(default=True)
+    verified_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [models.UniqueConstraint(fields=["identifier"], condition=~Q(identifier=""), name="unique_carrier_identifier")]
 
 
 class Inventory(SourceTrackedModel):
@@ -197,13 +344,20 @@ class Shipment(SourceTrackedModel):
     purchase_order = models.ForeignKey(PurchaseOrder, on_delete=models.CASCADE, related_name="shipments")
     origin = models.CharField(max_length=120)
     destination = models.CharField(max_length=120)
+    origin_warehouse = models.ForeignKey(Warehouse, null=True, blank=True, on_delete=models.PROTECT, related_name="origin_shipments")
+    destination_warehouse = models.ForeignKey(Warehouse, null=True, blank=True, on_delete=models.PROTECT, related_name="destination_shipments")
+    destination_record = models.ForeignKey(DistributionDestination, null=True, blank=True, on_delete=models.SET_NULL, related_name="shipments")
     origin_latitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True, validators=[MinValueValidator(-90), MaxValueValidator(90)])
     origin_longitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True, validators=[MinValueValidator(-180), MaxValueValidator(180)])
     destination_latitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True, validators=[MinValueValidator(-90), MaxValueValidator(90)])
     destination_longitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True, validators=[MinValueValidator(-180), MaxValueValidator(180)])
     route_geometry = models.JSONField(null=True, blank=True, validators=[validate_route_geometry])
     route_geometry_source = models.CharField(max_length=120, blank=True)
+    route_distance_km = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True, validators=[MinValueValidator(0)])
+    estimated_transit_hours = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True, validators=[MinValueValidator(0)])
+    route_source_updated_at = models.DateTimeField(null=True, blank=True)
     carrier = models.CharField(max_length=120, blank=True)
+    carrier_record = models.ForeignKey(Carrier, null=True, blank=True, on_delete=models.SET_NULL, related_name="shipments")
     eta = models.DateField(null=True, blank=True)
     actual_delivery_date = models.DateField(null=True, blank=True)
     delivery_outcome_verified = models.BooleanField(default=False)
@@ -241,6 +395,65 @@ class Shipment(SourceTrackedModel):
                 ),
                 name="shipment_destination_coord_pair",
             ),
+        ]
+
+
+class ShipmentLine(SourceTrackedModel):
+    shipment = models.ForeignKey(Shipment, on_delete=models.PROTECT, related_name="lines")
+    purchase_order_line = models.ForeignKey(PurchaseOrderLine, on_delete=models.PROTECT, related_name="shipment_allocations")
+    quantity = models.DecimalField(max_digits=14, decimal_places=2, validators=[MinValueValidator(Decimal("0.01"))])
+    unit = models.CharField(max_length=20, blank=True)
+
+    class Meta:
+        ordering = ["shipment__reference", "purchase_order_line__line_number"]
+        constraints = [
+            models.UniqueConstraint(fields=["shipment", "purchase_order_line"], name="unique_shipment_purchase_order_line"),
+            models.CheckConstraint(condition=Q(quantity__gt=0), name="shipment_line_quantity_positive"),
+        ]
+
+
+class ShipmentMilestone(SourceTrackedModel):
+    TYPES = [
+        ("created", "Created"), ("dispatched", "Dispatched"), ("picked_up", "Picked up"),
+        ("in_transit", "In transit"), ("distribution_center", "Arrived at distribution center"),
+        ("out_for_delivery", "Out for delivery"), ("delivered", "Delivered"),
+        ("delayed", "Delayed"), ("exception", "Exception reported"),
+    ]
+    shipment = models.ForeignKey(Shipment, on_delete=models.PROTECT, related_name="milestones")
+    event_type = models.CharField(max_length=24, choices=TYPES)
+    occurred_at = models.DateTimeField()
+    location = models.CharField(max_length=180, blank=True)
+    source_event_id = models.CharField(max_length=180, blank=True)
+    details = models.CharField(max_length=500, blank=True)
+
+    class Meta:
+        ordering = ["occurred_at", "created_at"]
+        constraints = [models.UniqueConstraint(
+            fields=["shipment", "source_name", "source_event_id"],
+            condition=~Q(source_name="") & ~Q(source_event_id=""),
+            name="unique_shipment_milestone_source_event",
+        )]
+
+
+class ShipmentQualityRecord(SourceTrackedModel):
+    shipment_line = models.ForeignKey(ShipmentLine, on_delete=models.PROTECT, related_name="quality_records")
+    inspection_reference = models.CharField(max_length=120, blank=True)
+    inspected_quantity = models.DecimalField(max_digits=14, decimal_places=2, validators=[MinValueValidator(Decimal("0.01"))])
+    accepted_quantity = models.DecimalField(max_digits=14, decimal_places=2, default=0, validators=[MinValueValidator(0)])
+    rejected_quantity = models.DecimalField(max_digits=14, decimal_places=2, default=0, validators=[MinValueValidator(0)])
+    inspected_at = models.DateTimeField()
+    verified_by = models.CharField(max_length=150, blank=True)
+    evidence = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["-inspected_at"]
+        constraints = [
+            models.CheckConstraint(condition=Q(inspected_quantity__gt=0), name="quality_inspected_quantity_positive"),
+            models.CheckConstraint(condition=Q(accepted_quantity__gte=0), name="quality_accepted_nonnegative"),
+            models.CheckConstraint(condition=Q(rejected_quantity__gte=0), name="quality_rejected_nonnegative"),
+            models.CheckConstraint(condition=Q(accepted_quantity__lte=models.F("inspected_quantity")), name="quality_accepted_lte_inspected"),
+            models.CheckConstraint(condition=Q(rejected_quantity__lte=models.F("inspected_quantity")), name="quality_rejected_lte_inspected"),
+            models.CheckConstraint(condition=Q(accepted_quantity__lte=models.F("inspected_quantity") - models.F("rejected_quantity")), name="quality_accounted_lte_inspected"),
         ]
 
 

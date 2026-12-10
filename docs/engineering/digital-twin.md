@@ -28,9 +28,19 @@ These are the stored relationships from which the graph is generated:
 erDiagram
   SUPPLIER ||--o{ PURCHASE_ORDER : supplies
   SUPPLIER o|--o{ MATERIAL : preferred_supplier
+  SUPPLIER ||--o{ SUPPLIER_MATERIAL : qualified_for
+  MATERIAL ||--o{ SUPPLIER_MATERIAL : sourced_from
+  SUPPLY_CHAIN_LOCATION o|--o{ SUPPLIER : supplier_site
+  SUPPLY_CHAIN_LOCATION o|--o{ WAREHOUSE : warehouse_site
   PURCHASE_ORDER ||--o{ PURCHASE_ORDER_LINE : contains
   MATERIAL ||--o{ PURCHASE_ORDER_LINE : ordered_as
   PURCHASE_ORDER ||--o{ SHIPMENT : transported_by
+  SHIPMENT ||--o{ SHIPMENT_LINE : allocates
+  PURCHASE_ORDER_LINE ||--o{ SHIPMENT_LINE : fulfilled_by
+  SHIPMENT ||--o{ SHIPMENT_MILESTONE : tracked_by
+  SHIPMENT_LINE ||--o{ SHIPMENT_QUALITY_RECORD : inspected_as
+  SHIPMENT }o--o| CARRIER : carried_by
+  SHIPMENT }o--o| DISTRIBUTION_DESTINATION : delivered_to
   MATERIAL ||--o{ INVENTORY : stocked_as
   WAREHOUSE o|--o{ INVENTORY : stores
   INVENTORY ||--o{ INVENTORY_MOVEMENT : changes
@@ -39,9 +49,9 @@ erDiagram
   DISRUPTION o|--o{ EXTERNAL_FEED_EVENT : sourced_from
 ```
 
-ARES has no customer or distribution-destination entity. Shipment origin/destination are text fields, with optional paired coordinates. A shipment is connected to a warehouse only when the endpoint text exactly matches a unique warehouse name or code; ARES does not geocode or guess this relationship. `PurchaseOrder.material` remains as a compatibility field; graph generation uses normalized `PurchaseOrderLine` rows when present and falls back to the legacy header material when no lines exist.
+Supplier and warehouse locations can link to a normalized `SupplyChainLocation`; shipment records can link explicitly to origin/destination warehouses, a distribution destination, and a carrier. These relationships are optional and are not filled by matching names during migration. For legacy shipment rows with no explicit warehouse relationship, graph generation still permits an exact, unambiguous warehouse name/code match and labels that edge as a legacy resolution. ARES does not geocode or guess a relationship. `PurchaseOrder.material` remains as a compatibility field; graph generation uses normalized `PurchaseOrderLine` rows when present and falls back to the legacy header material when no lines exist.
 
-The graph contains supplier, warehouse, material, purchase-order, shipment, and disruption nodes. A material can have multiple map locations from its preferred supplier and inventory warehouses. A shipment can have separate origin and destination locations and may optionally store a GeoJSON `LineString` or `MultiLineString` plus the source attribution entered by the importer. ARES stores that attribution as provided; it does not verify that the path reflects carrier operations. The World map draws the supplied path as a solid line; endpoint-only connectors are dashed and are not presented as actual carrier routes. ARES never infers routes or facility coordinates. Inventory balances are represented in `stores` edge metadata, not duplicated as graph nodes.
+The graph contains supplier, warehouse, material, purchase-order, shipment, and disruption nodes. Active supplier/material qualifications appear as supply edges and mark whether the qualification is verified. Shipment allocations appear as material edges with allocated quantities; shipment-to-warehouse edges prefer explicit foreign keys. A material can have multiple map locations from its suppliers and inventory warehouses. A shipment can have separate origin and destination locations and may optionally store a GeoJSON `LineString` or `MultiLineString` plus the source attribution entered by the importer. ARES stores that attribution as provided; it does not verify that the path reflects carrier operations. The World map draws the supplied path as a solid line; endpoint-only connectors are dashed and are not presented as actual carrier routes. ARES never infers routes or facility coordinates. Inventory balances are represented in `stores` edge metadata, not duplicated as graph nodes.
 
 ## Graph generation and API
 
@@ -107,7 +117,7 @@ Supported scenarios are supplier failure, warehouse failure, shipment delay, rou
 
 The returned result is explicitly labeled `SIMULATED` and is saved under its own simulation ID. The engine reads current inventory, dated issue movements, open purchase-order quantities, shipment status, and known dates into a calculation snapshot. It does not save changes to inventory, POs, shipments, suppliers, or warehouses. Results include baseline and simulated horizon-end availability, material-level consequence text, and shifted ETA details for shipment-delay scenarios. Intermediate day-by-day stockout timing is not modeled.
 
-Shipment records do not allocate quantities to purchase-order lines. For a shipment-delay/route scenario, ARES therefore treats the linked PO's outstanding quantity as carried by that shipment; if multiple shipments link to the PO, the output warns that this assumption may overstate the affected quantity. Inbound orders with no usable expected date/ETA are excluded from quantitative horizon projections and identified as a data gap. Warehouse destination matching is exact; unresolved inbound destination is not assigned to the failed warehouse. Demand-surge impact is quantified only after at least 60 days of movement history and 10 distinct issue dates; otherwise the result says it is insufficiently supported.
+Shipment records can now allocate quantities to purchase-order lines, including split shipments; API writes keep the summed allocations within the order-line quantity. The current simulation projection has not yet been updated to use those allocated quantities: for a shipment-delay/route scenario, it still treats the linked PO's outstanding quantity as carried by that shipment and warns when multiple shipments link to the PO. Inbound orders with no usable expected date/ETA are excluded from quantitative horizon projections and identified as a data gap. Warehouse destination matching is exact for legacy rows; unresolved inbound destination is not assigned to the failed warehouse. Demand-surge impact is quantified only after at least 60 days of movement history and 10 distinct issue dates; otherwise the result says it is insufficiently supported.
 
 The `route_disruption` scenario currently applies a selected `delay_days` value to one shipment, like `shipment_delay`; saved route geometry supports map display and polygon exposure checks, but ARES has no alternate-route provider/model. It does not calculate a reroute or derive a delay from the GDACS boundary.
 
@@ -155,11 +165,11 @@ The request accepts at most 10 `recovery_options`. Each option must have a `sour
 
 For a route option, set `strategy_type` to `route_alternative`, `shipment_id` to the selected shipment UUID, `route_geometry` to a valid operator-sourced GeoJSON `LineString` or `MultiLineString`, and provide `transit_days` and `source_reference`. `estimated_transfer_cost` and its three-letter `currency` are optional. ARES does not supply sample route coordinates because they would not represent a verified shipment path.
 
-For inventory redistribution, `release_reorder_buffer` defaults to false. Transfers above the current reorder-point buffer require it to be explicitly set true. During a warehouse-failure simulation, stock can be rescued from the affected warehouse only under the stated assumption that it can move before the site becomes unavailable. Transferring stock between other warehouses changes location, not total network availability; ARES lacks location-level demand and destination-capacity data.
+For inventory redistribution, `release_reorder_buffer` defaults to false. Transfers above the current reorder-point buffer require it to be explicitly set true. During a warehouse-failure simulation, stock can be rescued from the affected warehouse only under the stated assumption that it can move before the site becomes unavailable. Transferring stock between other warehouses changes location, not total network availability. Warehouse-capacity and destination records now exist, but the simulator does not yet use those constraints or location-level demand.
 
 Emergency procurement requires at least one approver-verified delivered shipment for the selected supplier/material pair and rejects blocked suppliers and the failed supplier in a supplier-failure scenario. The quantity and lead time remain assumptions. If a current unit-cost estimate is not entered, ARES may show a historical verified PO price, clearly labeled as historical rather than a current quote. Supplier candidates derived from verified history never imply current capacity or willingness.
 
-An alternate route is accepted only for the selected shipment in a `route_disruption` scenario. It requires a validated GeoJSON `LineString`/`MultiLineString`, an operator-supplied transit duration, and source reference. The simulation uses outstanding PO quantities because shipment-to-line allocations are not modeled. It does not request or derive routing, traffic, border, or carrier data.
+An alternate route is accepted only for the selected shipment in a `route_disruption` scenario. It requires a validated GeoJSON `LineString`/`MultiLineString`, an operator-supplied transit duration, and source reference. Shipment-to-purchase-order-line allocations are now modeled and available through the API and Digital Twin graph, but the simulation still uses outstanding PO quantities and does not yet consume those allocations. It does not request or derive routing, traffic, border, or carrier data.
 
 Each recovery option is evaluated by itself unless multiple entries share the same `combination_name`. A named combination applies its entries in the supplied order to one isolated projection; recovery time uses the slowest component under an explicit parallel-execution assumption. Combined cost is shown only when every component has an estimate in the same currency. Transfer limits are enforced cumulatively within the combination.
 

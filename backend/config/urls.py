@@ -18,13 +18,25 @@ from supply_chain.views import (
     ResponseActionViewSet,
     ResponsePlanViewSet, RiskAlertViewSet, RiskAssessmentViewSet, ShipmentViewSet,
     SupplierViewSet, WarehouseViewSet, health, overview, risk_assess,
+    CarrierViewSet, DistributionDestinationViewSet, ShipmentLineViewSet,
+    ShipmentMilestoneViewSet, ShipmentQualityRecordViewSet,
+    SupplierCapacityViewSet, SupplierContractViewSet, SupplierMaterialViewSet,
+    SupplierQuoteViewSet, SupplyChainLocationViewSet, WarehouseCapacityViewSet,
     predictive_risk, inventory_forecast, risk_calibration, risk_outcome_upsert, risk_policy, map_data,
 )
 
 router = DefaultRouter()
 router.register("suppliers", SupplierViewSet)
+router.register("supply-chain-locations", SupplyChainLocationViewSet)
+router.register("supplier-materials", SupplierMaterialViewSet)
+router.register("supplier-capacities", SupplierCapacityViewSet)
+router.register("supplier-quotes", SupplierQuoteViewSet)
+router.register("supplier-contracts", SupplierContractViewSet)
 router.register("materials", MaterialViewSet)
 router.register("warehouses", WarehouseViewSet)
+router.register("warehouse-capacities", WarehouseCapacityViewSet)
+router.register("distribution-destinations", DistributionDestinationViewSet)
+router.register("carriers", CarrierViewSet)
 router.register("inventory", InventoryViewSet)
 router.register("inventory-movements", InventoryMovementViewSet)
 router.register("purchase-orders", PurchaseOrderViewSet)
@@ -32,6 +44,9 @@ router.register("purchase-order-lines", PurchaseOrderLineViewSet)
 router.register("response-plans", ResponsePlanViewSet)
 router.register("response-actions", ResponseActionViewSet)
 router.register("shipments", ShipmentViewSet)
+router.register("shipment-lines", ShipmentLineViewSet)
+router.register("shipment-milestones", ShipmentMilestoneViewSet)
+router.register("shipment-quality-records", ShipmentQualityRecordViewSet)
 router.register("disruptions", DisruptionViewSet)
 router.register("audit-events", AuditEventViewSet)
 router.register("risk/assessments", RiskAssessmentViewSet, basename="risk-assessment")

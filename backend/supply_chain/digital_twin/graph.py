@@ -9,7 +9,7 @@ from django.db.models import Q
 from supply_chain.geospatial import normalize_geojson_geometry
 from supply_chain.models import (
     Disruption, ExternalFeedEvent, Inventory, Material, PurchaseOrder,
-    PurchaseOrderLine, Shipment, Supplier, Warehouse,
+    PurchaseOrderLine, Shipment, Supplier, SupplierMaterial, Warehouse,
 )
 
 
@@ -37,6 +37,17 @@ def _coordinates(latitude, longitude, label="", source="record"):
     if not (-90 <= lat <= 90 and -180 <= lon <= 180):
         return None
     return {"latitude": lat, "longitude": lon, "label": label, "source": source}
+
+
+def _entity_coordinates(entity, label, source):
+    """Prefer explicit entity coordinates, then its normalized location record."""
+    direct = _coordinates(entity.latitude, entity.longitude, label, source)
+    if direct:
+        return direct
+    location = getattr(entity, "location_record", None)
+    if location:
+        return _coordinates(location.latitude, location.longitude, location.name, f"{source}_location_record")
+    return None
 
 
 def _source_point(payload, label):
@@ -97,11 +108,15 @@ def build_graph():
     """Build a graph snapshot from persisted ARES records, without synthetic entities."""
     nodes, edges = [], []
     node_ids = set()
-    suppliers = list(Supplier.objects.all())
-    warehouses = list(Warehouse.objects.all())
+    edge_by_id = {}
+    suppliers = list(Supplier.objects.select_related("location_record"))
+    warehouses = list(Warehouse.objects.select_related("location_record"))
     materials = list(Material.objects.select_related("preferred_supplier").prefetch_related("inventory__warehouse"))
     orders = list(PurchaseOrder.objects.select_related("supplier", "material").prefetch_related("lines__material", "shipments"))
-    shipments = list(Shipment.objects.select_related("purchase_order", "purchase_order__supplier"))
+    shipments = list(Shipment.objects.select_related(
+        "purchase_order", "purchase_order__supplier", "origin_warehouse__location_record",
+        "destination_warehouse__location_record", "destination_record__location_record", "carrier_record",
+    ).prefetch_related("lines__purchase_order_line__material"))
     disruptions = list(Disruption.objects.select_related("affected_supplier", "affected_shipment"))
 
     def add_node(node):
@@ -111,12 +126,21 @@ def build_graph():
 
     def add_edge(source, target, relation, status_value="normal", metadata=None):
         if source in node_ids and target in node_ids:
-            edges.append({"id": f"{source}|{relation}|{target}", "source": source, "target": target,
-                          "type": relation, "status": status_value, "metadata": metadata or {}})
+            edge_id = f"{source}|{relation}|{target}"
+            if edge_id in edge_by_id:
+                edge_by_id[edge_id]["metadata"].update(metadata or {})
+                if status_value == "unverified":
+                    edge_by_id[edge_id]["status"] = status_value
+                return
+            edge = {"id": edge_id, "source": source, "target": target,
+                    "type": relation, "status": status_value, "metadata": metadata or {}}
+            edge_by_id[edge_id] = edge
+            edges.append(edge)
 
     for supplier in suppliers:
+        supplier_location = _entity_coordinates(supplier, supplier.name, "supplier")
         node = _base_node("supplier", supplier, supplier.name, supplier.status,
-                          [_coordinates(supplier.latitude, supplier.longitude, supplier.name)],
+                          [supplier_location],
                           {"risk_score": supplier.risk_score, "lead_time_days": supplier.lead_time_days},
                           expected_location_count=1,
                           code=supplier.code, country=supplier.country, region=supplier.region,
@@ -124,8 +148,9 @@ def build_graph():
         node["risk_level"] = "critical" if supplier.status == "blocked" or supplier.risk_score >= 70 else "warning" if supplier.status == "watch" or supplier.risk_score >= 40 else "normal"
         add_node(node)
     for warehouse in warehouses:
+        warehouse_location = _entity_coordinates(warehouse, warehouse.name, "warehouse")
         add_node(_base_node("warehouse", warehouse, warehouse.name, "active" if warehouse.active else "inactive",
-                            [_coordinates(warehouse.latitude, warehouse.longitude, warehouse.name)],
+                            [warehouse_location],
                             {"inventory_records": warehouse.inventory.count()}, expected_location_count=1, code=warehouse.code,
                             country=warehouse.country, region=warehouse.region, warehouse_type=warehouse.warehouse_type,
                             active=warehouse.active))
@@ -133,12 +158,11 @@ def build_graph():
         inventory = list(material.inventory.select_related("warehouse"))
         material_locations = []
         if material.preferred_supplier_id:
-            material_locations.append(_coordinates(material.preferred_supplier.latitude, material.preferred_supplier.longitude,
-                                                   material.preferred_supplier.name, "preferred_supplier"))
+            material_locations.append(_entity_coordinates(material.preferred_supplier,
+                                                           material.preferred_supplier.name, "preferred_supplier"))
         for record in inventory:
             if record.warehouse_id:
-                material_locations.append(_coordinates(record.warehouse.latitude, record.warehouse.longitude,
-                                                       record.warehouse.name, "inventory_warehouse"))
+                material_locations.append(_entity_coordinates(record.warehouse, record.warehouse.name, "inventory_warehouse"))
         material_locations = list({(item["latitude"], item["longitude"], item["source"]): item
                                    for item in material_locations if item}.values())
         on_hand = sum((item.quantity for item in inventory), Decimal("0"))
@@ -153,7 +177,7 @@ def build_graph():
                             unit=material.unit, criticality=material.criticality,
                             preferred_supplier_id=str(material.preferred_supplier_id) if material.preferred_supplier_id else None))
     for order in orders:
-        supplier_location = _coordinates(order.supplier.latitude, order.supplier.longitude, order.supplier.name, "supplier")
+        supplier_location = _entity_coordinates(order.supplier, order.supplier.name, "supplier")
         items = _po_items(order)
         add_node(_base_node("purchase_order", order, order.number, order.status, [supplier_location],
                             {"line_count": len(items), "quantity": str(sum((item[1] for item in items), Decimal("0")))},
@@ -162,9 +186,18 @@ def build_graph():
                             expected_date=order.expected_date.isoformat() if order.expected_date else None,
                             material_skus=[item[0].sku for item in items]))
     for shipment in shipments:
+        origin_location = _coordinates(shipment.origin_latitude, shipment.origin_longitude, shipment.origin, "shipment_origin")
+        if not origin_location and shipment.origin_warehouse_id:
+            origin_location = _entity_coordinates(shipment.origin_warehouse, shipment.origin_warehouse.name, "origin_warehouse")
+        destination_location = _coordinates(shipment.destination_latitude, shipment.destination_longitude, shipment.destination, "shipment_destination")
+        if not destination_location and shipment.destination_warehouse_id:
+            destination_location = _entity_coordinates(shipment.destination_warehouse, shipment.destination_warehouse.name, "destination_warehouse")
+        if not destination_location and shipment.destination_record_id and shipment.destination_record.location_record_id:
+            location = shipment.destination_record.location_record
+            destination_location = _coordinates(location.latitude, location.longitude, location.name, "distribution_destination")
         locations = [
-            _coordinates(shipment.origin_latitude, shipment.origin_longitude, shipment.origin, "shipment_origin"),
-            _coordinates(shipment.destination_latitude, shipment.destination_longitude, shipment.destination, "shipment_destination"),
+            origin_location,
+            destination_location,
         ]
         route_geometry = shipment.route_geometry
         if route_geometry:
@@ -175,10 +208,17 @@ def build_graph():
             except (TypeError, ValueError):
                 route_geometry = None
         add_node(_base_node("shipment", shipment, shipment.reference, shipment.status, locations,
-                            {"risk_score": shipment.risk_score, "eta": shipment.eta.isoformat() if shipment.eta else None},
+                            {"risk_score": shipment.risk_score, "eta": shipment.eta.isoformat() if shipment.eta else None,
+                             "allocated_quantity": str(sum((line.quantity for line in shipment.lines.all()), Decimal("0")))},
                             expected_location_count=0 if route_geometry else 2,
                             purchase_order_number=shipment.purchase_order.number, origin=shipment.origin,
                             destination=shipment.destination, carrier=shipment.carrier,
+                            carrier_record_id=str(shipment.carrier_record_id) if shipment.carrier_record_id else None,
+                            origin_warehouse_id=str(shipment.origin_warehouse_id) if shipment.origin_warehouse_id else None,
+                            destination_warehouse_id=str(shipment.destination_warehouse_id) if shipment.destination_warehouse_id else None,
+                            destination_record_id=str(shipment.destination_record_id) if shipment.destination_record_id else None,
+                            route_distance_km=str(shipment.route_distance_km) if shipment.route_distance_km is not None else None,
+                            estimated_transit_hours=str(shipment.estimated_transit_hours) if shipment.estimated_transit_hours is not None else None,
                             route_geometry=route_geometry,
                             route_geometry_source=shipment.route_geometry_source if route_geometry else "",
                             route_coordinates=[[loc["latitude"], loc["longitude"]] for loc in locations if loc]))
@@ -238,6 +278,18 @@ def build_graph():
         if material.preferred_supplier_id:
             add_edge(f"supplier:{material.preferred_supplier_id}", f"material:{material.pk}", "supplies",
                      metadata={"basis": "preferred_supplier"})
+    for qualification in SupplierMaterial.objects.filter(active=True, compatible=True).select_related("supplier", "material"):
+        is_current = not (
+            (qualification.effective_from and qualification.effective_from > timezone.localdate())
+            or (qualification.effective_until and qualification.effective_until < timezone.localdate())
+        )
+        is_verified = bool(qualification.verified_at and qualification.verified_at <= now)
+        add_edge(f"supplier:{qualification.supplier_id}", f"material:{qualification.material_id}", "supplies",
+                 status_value="expired" if not is_current else "normal" if is_verified else "unverified",
+                 metadata={"basis": "supplier_material_qualification", "verified": is_verified, "current": is_current,
+                           "lead_time_days": qualification.lead_time_days,
+                           "minimum_order_quantity": str(qualification.minimum_order_quantity) if qualification.minimum_order_quantity is not None else None,
+                           "maximum_order_quantity": str(qualification.maximum_order_quantity) if qualification.maximum_order_quantity is not None else None})
     for order in orders:
         supplier_id = f"supplier:{order.supplier_id}"
         order_id = f"purchase_order:{order.pk}"
@@ -260,11 +312,29 @@ def build_graph():
             if key:
                 warehouse_lookup[key].append(warehouse)
     for shipment in shipments:
-        for endpoint, label in (("origin", shipment.origin), ("destination", shipment.destination)):
-            matches = warehouse_lookup.get(label.strip().casefold(), [])
+        if shipment.origin_warehouse_id:
+            add_edge(f"shipment:{shipment.pk}", f"warehouse:{shipment.origin_warehouse_id}", "origin",
+                     metadata={"resolution": "explicit foreign key"})
+        if shipment.destination_warehouse_id:
+            add_edge(f"shipment:{shipment.pk}", f"warehouse:{shipment.destination_warehouse_id}", "destination",
+                     metadata={"resolution": "explicit foreign key"})
+        else:
+            matches = warehouse_lookup.get(shipment.destination.strip().casefold(), [])
             if len(matches) == 1:
-                add_edge(f"shipment:{shipment.pk}", f"warehouse:{matches[0].pk}", endpoint,
-                         metadata={"resolution": "exact warehouse name/code"})
+                add_edge(f"shipment:{shipment.pk}", f"warehouse:{matches[0].pk}", "destination",
+                         metadata={"resolution": "legacy exact warehouse name/code"})
+        if not shipment.origin_warehouse_id:
+            matches = warehouse_lookup.get(shipment.origin.strip().casefold(), [])
+            if len(matches) == 1:
+                add_edge(f"shipment:{shipment.pk}", f"warehouse:{matches[0].pk}", "origin",
+                         metadata={"resolution": "legacy exact warehouse name/code"})
+        allocated_by_material = defaultdict(Decimal)
+        for allocation in shipment.lines.select_related("purchase_order_line__material"):
+            allocated_by_material[allocation.purchase_order_line.material_id] += allocation.quantity
+        for material_id, allocated_quantity in allocated_by_material.items():
+            add_edge(f"shipment:{shipment.pk}", f"material:{material_id}", "allocates",
+                     status_value=shipment.status,
+                     metadata={"allocated_quantity": str(allocated_quantity), "basis": "shipment_line"})
     for disruption in disruptions:
         disruption_id = f"disruption:{disruption.pk}"
         if disruption.affected_supplier_id:

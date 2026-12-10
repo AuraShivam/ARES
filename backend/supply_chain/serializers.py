@@ -3,6 +3,7 @@ from decimal import Decimal
 from hashlib import sha1
 
 from django.db import transaction
+from django.db.models import Sum
 from django.utils import timezone
 from rest_framework import serializers
 from .geospatial import MAX_ROUTE_GEOMETRY_POSITIONS, normalize_geojson_geometry
@@ -12,6 +13,9 @@ from .models import (
     NotificationDelivery, PurchaseOrderLine, ResponseAction, ResponseActionExecution,
     ResponsePlan, RiskAlert, RiskAssessmentSnapshot, RiskOutcome, Shipment, Supplier, Warehouse,
     PredictiveEvaluationRun, ResponsePlanEffectivenessReview, ShipmentRiskPredictionSnapshot,
+    Carrier, DistributionDestination, ShipmentLine, ShipmentMilestone, ShipmentQualityRecord,
+    SupplierCapacity, SupplierContract, SupplierMaterial, SupplierQuote, SupplyChainLocation,
+    WarehouseCapacity,
 )
 
 
@@ -50,6 +54,148 @@ class WarehouseSerializer(serializers.ModelSerializer):
         if (latitude is None) != (longitude is None):
             raise serializers.ValidationError({"latitude": "Provide latitude and longitude together."})
         return attrs
+
+
+class SourceTrackedSerializer(serializers.ModelSerializer):
+    class Meta:
+        fields = "__all__"
+        read_only_fields = ("created_at", "updated_at")
+
+    def validate(self, attrs):
+        verified_at = attrs.get("verified_at")
+        if verified_at is not None:
+            request = self.context.get("request")
+            user = getattr(request, "user", None)
+            if not user or not user.is_authenticated or not (
+                user.is_staff or user.groups.filter(name="ares_approvers").exists()
+            ):
+                raise serializers.ValidationError({"verified_at": "Only an ARES approver can mark a supplier or logistics source record verified."})
+            if verified_at > timezone.now():
+                raise serializers.ValidationError({"verified_at": "A source record cannot be verified in the future."})
+        return attrs
+
+
+class SupplyChainLocationSerializer(SourceTrackedSerializer):
+    class Meta(SourceTrackedSerializer.Meta):
+        model = SupplyChainLocation
+
+    def validate(self, attrs):
+        latitude = attrs.get("latitude", getattr(self.instance, "latitude", None))
+        longitude = attrs.get("longitude", getattr(self.instance, "longitude", None))
+        if (latitude is None) != (longitude is None):
+            raise serializers.ValidationError({"latitude": "Provide latitude and longitude together."})
+        return super().validate(attrs)
+
+
+class SupplierMaterialSerializer(SourceTrackedSerializer):
+    class Meta(SourceTrackedSerializer.Meta):
+        model = SupplierMaterial
+
+    def validate(self, attrs):
+        minimum = attrs.get("minimum_order_quantity", getattr(self.instance, "minimum_order_quantity", None))
+        maximum = attrs.get("maximum_order_quantity", getattr(self.instance, "maximum_order_quantity", None))
+        start = attrs.get("effective_from", getattr(self.instance, "effective_from", None))
+        end = attrs.get("effective_until", getattr(self.instance, "effective_until", None))
+        if minimum is not None and maximum is not None and maximum < minimum:
+            raise serializers.ValidationError({"maximum_order_quantity": "Maximum quantity must be at least the minimum quantity."})
+        if start and end and end < start:
+            raise serializers.ValidationError({"effective_until": "Validity cannot end before it starts."})
+        return super().validate(attrs)
+
+
+class SupplierCapacitySerializer(SourceTrackedSerializer):
+    class Meta(SourceTrackedSerializer.Meta):
+        model = SupplierCapacity
+
+    def validate(self, attrs):
+        material = attrs.get("material", getattr(self.instance, "material", None))
+        unit = attrs.get("unit", getattr(self.instance, "unit", ""))
+        if material and not unit:
+            attrs["unit"] = material.unit
+        elif material and unit.casefold() != material.unit.casefold():
+            raise serializers.ValidationError({"unit": "Capacity must use the material's recorded unit; ARES does not convert units."})
+        available = attrs.get("available_quantity", getattr(self.instance, "available_quantity", None))
+        reserved = attrs.get("reserved_quantity", getattr(self.instance, "reserved_quantity", Decimal("0")))
+        if available is not None and reserved > available:
+            raise serializers.ValidationError({"reserved_quantity": "Reserved quantity cannot exceed known available capacity."})
+        return super().validate(attrs)
+
+
+class SupplierQuoteSerializer(SourceTrackedSerializer):
+    class Meta(SourceTrackedSerializer.Meta):
+        model = SupplierQuote
+
+    def validate(self, attrs):
+        quoted = attrs.get("quoted_at", getattr(self.instance, "quoted_at", None))
+        expires = attrs.get("valid_until", getattr(self.instance, "valid_until", None))
+        currency = attrs.get("currency", getattr(self.instance, "currency", "USD"))
+        if quoted and expires and expires < quoted:
+            raise serializers.ValidationError({"valid_until": "Quote validity cannot end before it was quoted."})
+        if len(currency) != 3 or not currency.isalpha():
+            raise serializers.ValidationError({"currency": "Provide a three-letter currency code."})
+        attrs["currency"] = currency.upper()
+        return super().validate(attrs)
+
+
+class SupplierContractSerializer(SourceTrackedSerializer):
+    class Meta(SourceTrackedSerializer.Meta):
+        model = SupplierContract
+
+    def validate(self, attrs):
+        minimum = attrs.get("minimum_order_quantity", getattr(self.instance, "minimum_order_quantity", None))
+        maximum = attrs.get("maximum_order_quantity", getattr(self.instance, "maximum_order_quantity", None))
+        start = attrs.get("valid_from", getattr(self.instance, "valid_from", None))
+        end = attrs.get("valid_until", getattr(self.instance, "valid_until", None))
+        currency = attrs.get("currency", getattr(self.instance, "currency", ""))
+        price = attrs.get("agreed_unit_price", getattr(self.instance, "agreed_unit_price", None))
+        if minimum is not None and maximum is not None and maximum < minimum:
+            raise serializers.ValidationError({"maximum_order_quantity": "Maximum quantity must be at least the minimum quantity."})
+        if start and end and end < start:
+            raise serializers.ValidationError({"valid_until": "Contract validity cannot end before it starts."})
+        if price is not None and not currency:
+            raise serializers.ValidationError({"currency": "A currency is required when an agreed price is recorded."})
+        if currency and (len(currency) != 3 or not currency.isalpha()):
+            raise serializers.ValidationError({"currency": "Provide a three-letter currency code."})
+        if currency:
+            attrs["currency"] = currency.upper()
+        return super().validate(attrs)
+
+
+class WarehouseCapacitySerializer(SourceTrackedSerializer):
+    class Meta(SourceTrackedSerializer.Meta):
+        model = WarehouseCapacity
+
+    def validate(self, attrs):
+        material = attrs.get("material", getattr(self.instance, "material", None))
+        unit = attrs.get("unit", getattr(self.instance, "unit", ""))
+        if material and not unit:
+            attrs["unit"] = material.unit
+        elif material and unit.casefold() != material.unit.casefold():
+            raise serializers.ValidationError({"unit": "Material-specific warehouse capacity must use the material's recorded unit."})
+        elif not material and not unit:
+            raise serializers.ValidationError({"unit": "Provide a unit for warehouse capacity that is not material-specific."})
+        capacity = attrs.get("capacity_quantity", getattr(self.instance, "capacity_quantity", None))
+        reserved = attrs.get("reserved_quantity", getattr(self.instance, "reserved_quantity", Decimal("0")))
+        if capacity is not None and reserved > capacity:
+            raise serializers.ValidationError({"reserved_quantity": "Reserved quantity cannot exceed warehouse capacity."})
+        return super().validate(attrs)
+
+
+class DistributionDestinationSerializer(SourceTrackedSerializer):
+    class Meta(SourceTrackedSerializer.Meta):
+        model = DistributionDestination
+
+
+class CarrierSerializer(SourceTrackedSerializer):
+    class Meta(SourceTrackedSerializer.Meta):
+        model = Carrier
+
+
+class SupplierEvaluationQuerySerializer(serializers.Serializer):
+    material_id = serializers.UUIDField()
+    quantity = serializers.DecimalField(max_digits=14, decimal_places=2, min_value=Decimal("0.01"))
+    warehouse_id = serializers.UUIDField(required=False)
+    currency = serializers.RegexField(regex=r"^[A-Za-z]{3}$", required=False, default="USD")
 
 
 def _warehouse_code_for_label(location):
@@ -177,11 +323,28 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
             line_numbers = [line["line_number"] for line in lines if line.get("line_number") is not None]
             if len(line_numbers) != len(set(line_numbers)):
                 raise serializers.ValidationError({"lines": "Line numbers must be unique within a purchase order."})
+            if self.instance:
+                existing_lines = {line.line_number: line for line in self.instance.lines.prefetch_related("shipment_allocations")}
+                submitted = {line["line_number"]: line for line in lines}
+                for line_number, existing in existing_lines.items():
+                    allocations = sum((row.quantity for row in existing.shipment_allocations.all()), Decimal("0"))
+                    proposed = submitted.get(line_number)
+                    if proposed is None and allocations:
+                        raise serializers.ValidationError({"lines": f"Order line {line_number} has shipment allocations and cannot be removed."})
+                    if proposed is not None and allocations:
+                        if proposed.get("quantity", existing.quantity) < allocations:
+                            raise serializers.ValidationError({"lines": f"Order line {line_number} quantity cannot be reduced below its shipment allocations."})
+                        if proposed.get("material", existing.material) != existing.material:
+                            raise serializers.ValidationError({"lines": f"Order line {line_number} material cannot change after shipment allocation."})
         elif self.instance:
             first = self.instance.lines.order_by("line_number").first()
             new_quantity = attrs.get("quantity", self.instance.quantity)
             if first and first.received_quantity > new_quantity:
                 raise serializers.ValidationError({"quantity": "Quantity cannot be lower than the received quantity on the first line."})
+            if first:
+                allocated = first.shipment_allocations.aggregate(total=Sum("quantity"))["total"] or Decimal("0")
+                if new_quantity < allocated:
+                    raise serializers.ValidationError({"quantity": "Quantity cannot be lower than the shipment allocations on the first line."})
         return attrs
 
     def get_total_value(self, obj):
@@ -211,6 +374,9 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
 
     @transaction.atomic
     def update(self, instance, validated_data):
+        # Lock existing order lines before changing/removing quantities so concurrent
+        # shipment allocations cannot exceed the committed purchase-order amount.
+        list(instance.lines.select_for_update().all())
         previous_order_quantity = sum((line.quantity for line in instance.lines.all()), Decimal("0"))
         previous_model_features = (instance.supplier_id, instance.ordered_at, previous_order_quantity)
         lines_data = validated_data.pop("lines", serializers.empty)
@@ -219,6 +385,17 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
             if not lines_data:
                 raise serializers.ValidationError({"lines": "A purchase order must contain at least one line."})
             existing_lines = {line.line_number: line for line in instance.lines.all()}
+            submitted_numbers = {line.get("line_number", index) for index, line in enumerate(lines_data, start=1)}
+            for line_number, existing in existing_lines.items():
+                allocated = existing.shipment_allocations.aggregate(total=Sum("quantity"))["total"] or Decimal("0")
+                proposed = next((line for index, line in enumerate(lines_data, start=1) if line.get("line_number", index) == line_number), None)
+                if allocated and line_number not in submitted_numbers:
+                    raise serializers.ValidationError({"lines": f"Order line {line_number} has shipment allocations and cannot be removed."})
+                if proposed is not None and allocated:
+                    if proposed.get("quantity", existing.quantity) < allocated:
+                        raise serializers.ValidationError({"lines": f"Order line {line_number} quantity cannot be reduced below its shipment allocations."})
+                    if proposed.get("material", existing.material) != existing.material:
+                        raise serializers.ValidationError({"lines": f"Order line {line_number} material cannot change after shipment allocation."})
             included_line_numbers = set()
             for index, line in enumerate(lines_data, start=1):
                 line.setdefault("line_number", index)
@@ -317,6 +494,7 @@ class InventoryMovementSerializer(serializers.ModelSerializer):
 
 class ShipmentSerializer(serializers.ModelSerializer):
     purchase_order_number = serializers.CharField(source="purchase_order.number", read_only=True)
+    allocated_quantity = serializers.SerializerMethodField()
 
     class Meta:
         model = Shipment
@@ -348,9 +526,16 @@ class ShipmentSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({latitude: f"Provide {latitude} and {longitude} together."})
         return attrs
 
+    def get_allocated_quantity(self, obj):
+        return str(obj.lines.aggregate(total=Sum("quantity"))["total"] or Decimal("0"))
+
     def update(self, instance, validated_data):
         # If a verified shipment's model inputs change, require a fresh outcome review.
-        feature_fields = ("purchase_order", "eta", "carrier", "origin", "destination", "status")
+        feature_fields = (
+            "purchase_order", "eta", "carrier", "carrier_record", "origin", "destination",
+            "origin_warehouse", "destination_warehouse", "destination_record", "route_geometry",
+            "route_geometry_source", "route_distance_km", "estimated_transit_hours", "status",
+        )
         features_changed = any(
             field in validated_data and validated_data[field] != getattr(instance, field)
             for field in feature_fields
@@ -363,6 +548,104 @@ class ShipmentSerializer(serializers.ModelSerializer):
             instance.delivery_outcome_intervention = "unknown"
             instance.delivery_outcome_response_plan = None
         return super().update(instance, validated_data)
+
+
+class ShipmentLineSerializer(serializers.ModelSerializer):
+    purchase_order_number = serializers.CharField(source="purchase_order_line.purchase_order.number", read_only=True)
+    line_number = serializers.IntegerField(source="purchase_order_line.line_number", read_only=True)
+    material_sku = serializers.CharField(source="purchase_order_line.material.sku", read_only=True)
+    material_name = serializers.CharField(source="purchase_order_line.material.name", read_only=True)
+
+    class Meta:
+        model = ShipmentLine
+        fields = "__all__"
+        read_only_fields = ("source_name", "source_key", "source_updated_at", "created_at", "updated_at")
+
+    def _save_allocation(self, validated_data, instance=None):
+        with transaction.atomic():
+            shipment = Shipment.objects.select_for_update().get(pk=validated_data.get("shipment", instance.shipment if instance else None).pk)
+            po_line = PurchaseOrderLine.objects.select_for_update().get(
+                pk=validated_data.get("purchase_order_line", instance.purchase_order_line if instance else None).pk
+            )
+            if shipment.purchase_order_id != po_line.purchase_order_id:
+                raise serializers.ValidationError({"purchase_order_line": "The allocated order line must belong to this shipment's purchase order."})
+            unit = validated_data.get("unit", instance.unit if instance else "")
+            if not unit:
+                validated_data["unit"] = po_line.material.unit
+            elif unit.casefold() != po_line.material.unit.casefold():
+                raise serializers.ValidationError({"unit": "Shipment allocation must use the purchase-order material's unit; ARES does not convert units."})
+            quantity = validated_data.get("quantity", instance.quantity if instance else None)
+            allocated = ShipmentLine.objects.filter(purchase_order_line=po_line).exclude(pk=instance.pk if instance else None).aggregate(total=Sum("quantity"))["total"] or Decimal("0")
+            if allocated + quantity > po_line.quantity:
+                raise serializers.ValidationError({"quantity": "Shipment allocations cannot exceed the purchase-order line quantity."})
+            if instance:
+                return super().update(instance, validated_data)
+            return super().create(validated_data)
+
+    def create(self, validated_data):
+        return self._save_allocation(validated_data)
+
+    def update(self, instance, validated_data):
+        return self._save_allocation(validated_data, instance)
+
+
+class ShipmentMilestoneSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ShipmentMilestone
+        fields = "__all__"
+        read_only_fields = ("created_at", "updated_at")
+        # Source-event duplicates are intentionally resolved by create() below.
+        validators = []
+
+    def create(self, validated_data):
+        self.idempotent_replay = False
+        source_name = validated_data.get("source_name", "")
+        source_event_id = validated_data.get("source_event_id", "")
+        if source_name and source_event_id:
+            instance, created = ShipmentMilestone.objects.get_or_create(
+                shipment=validated_data["shipment"], source_name=source_name,
+                source_event_id=source_event_id, defaults=validated_data,
+            )
+            self.idempotent_replay = not created
+            return instance
+        return super().create(validated_data)
+
+
+class ShipmentQualityRecordSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ShipmentQualityRecord
+        fields = "__all__"
+        read_only_fields = ("source_name", "source_key", "source_updated_at", "created_at", "updated_at", "verified_by")
+
+    def validate(self, attrs):
+        inspected = attrs.get("inspected_quantity", getattr(self.instance, "inspected_quantity", None))
+        accepted = attrs.get("accepted_quantity", getattr(self.instance, "accepted_quantity", Decimal("0")))
+        rejected = attrs.get("rejected_quantity", getattr(self.instance, "rejected_quantity", Decimal("0")))
+        inspected_at = attrs.get("inspected_at", getattr(self.instance, "inspected_at", None))
+        if accepted + rejected > inspected:
+            raise serializers.ValidationError({"rejected_quantity": "Accepted and rejected quantities cannot exceed the inspected quantity."})
+        if inspected_at and inspected_at > timezone.now():
+            raise serializers.ValidationError({"inspected_at": "An inspection cannot be recorded in the future."})
+        return attrs
+
+    def _save_record(self, validated_data, instance=None):
+        with transaction.atomic():
+            line = ShipmentLine.objects.select_for_update().get(
+                pk=validated_data.get("shipment_line", instance.shipment_line if instance else None).pk
+            )
+            inspected = validated_data.get("inspected_quantity", instance.inspected_quantity if instance else None)
+            other_inspected = ShipmentQualityRecord.objects.filter(shipment_line=line).exclude(pk=instance.pk if instance else None).aggregate(total=Sum("inspected_quantity"))["total"] or Decimal("0")
+            if other_inspected + inspected > line.quantity:
+                raise serializers.ValidationError({"inspected_quantity": "Inspection records cannot cover more than the allocated shipment quantity."})
+            if instance:
+                return super().update(instance, validated_data)
+            return super().create(validated_data)
+
+    def create(self, validated_data):
+        return self._save_record(validated_data)
+
+    def update(self, instance, validated_data):
+        return self._save_record(validated_data, instance)
 
 
 class DeliveryOutcomeVerificationSerializer(serializers.Serializer):

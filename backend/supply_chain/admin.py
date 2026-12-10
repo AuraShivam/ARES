@@ -4,10 +4,16 @@ from .models import (AuditEvent, Disruption, ExternalFeed, ExternalFeedEvent, In
                      NotificationDelivery, ResponseActionExecution, RiskAlert,
                      PredictiveEvaluationRun, RiskAssessmentSnapshot, RiskOutcome,
                      ResponsePlanEffectivenessReview, ShipmentRiskPredictionSnapshot,
-                     Shipment, Supplier, Warehouse)
+                     Shipment, Supplier, Warehouse, Carrier, DistributionDestination,
+                     ShipmentLine, ShipmentMilestone, ShipmentQualityRecord,
+                     SupplierCapacity, SupplierContract, SupplierMaterial, SupplierQuote,
+                     SupplyChainLocation, WarehouseCapacity)
 
 for model in (Supplier, Material, Warehouse, Inventory, InventoryMovement,
               PurchaseOrder, PurchaseOrderLine, Shipment, Disruption,
+              SupplyChainLocation, SupplierMaterial, SupplierCapacity, SupplierQuote,
+              SupplierContract, WarehouseCapacity, DistributionDestination, Carrier,
+              ShipmentLine, ShipmentMilestone, ShipmentQualityRecord,
               ExternalFeed, ExternalFeedEvent, RiskAssessmentSnapshot, RiskAlert, RiskOutcome,
               ResponsePlanEffectivenessReview, ShipmentRiskPredictionSnapshot,
               NotificationDelivery, ResponseActionExecution, PredictiveEvaluationRun):

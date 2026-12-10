@@ -24,7 +24,7 @@ The report exposes separate readiness for deterministic risk assessment, dated-d
 
 - Demand forecast eligibility is counted per material using the existing model's 180-day window, minimum 60 days of history, and at least 10 distinct issue dates.
 - Shipment-delay model readiness follows the existing model's minimum 40 consistent approver-verified deliveries, with at least 10 late and 10 on-time examples. Delay-duration readiness is reported separately and needs 8 late examples.
-- Supplier records currently identify a preferred supplier. A qualified alternative-supplier catalog, material capability/capacity, contract constraints, and current quote data are not modeled.
+- Supplier/material qualifications, capacity, quotes, and contract constraints are modeled with source provenance and authenticated APIs. The alternative-evaluation API treats unverified or stale values as conditional; the current AI supplier specialist tools do not yet call that API.
 - Shipment records can include endpoints and an optional source-attributed GeoJSON path. ARES does not supply a route provider, live carrier tracking, traffic feed, or route alternatives provider.
 - GDACS freshness and active alert counts come from the persisted feed status. A GDACS event is contextual hazard evidence and does not prove that a named ARES facility or shipment is impacted.
 - Source provenance counts records that have a non-empty `source_name`; they do not independently validate the source's truth.
@@ -111,7 +111,7 @@ The registered tools only read ARES data: data readiness, supplier, material, cu
 | Role | Focus and boundary |
 | --- | --- |
 | `risk_intelligence` | Summarize recorded disruption and stored deterministic risk evidence; does not recalculate risk scores. |
-| `supplier_intelligence` | Review supplier records and verified delivery history; qualified alternatives, capacity, and current quotes are not available. |
+| `supplier_intelligence` | Review supplier records and verified delivery history. Qualification/capacity/quote/contract records and an evaluation API exist, but this specialist is not yet wired to call it. |
 | `inventory_intelligence` | Review current balances, purchase-order context, and demand-data readiness; does not infer a forecast from balances alone. |
 | `logistics_intelligence` | Review shipments and linked disruptions; does not invent carrier tracking, routes, traffic, or alternate ETAs. |
 | `procurement_intelligence` | Review purchase orders, suppliers, materials, and stock; cannot create or approve procurement actions. |
@@ -159,7 +159,7 @@ The digital-twin impact API adds structured `evidence` and canonical `exposure_c
 
 `POST /api/digital-twin/simulations/` now accepts up to 10 explicit recovery options and optional `ranking_weights`. Supplier alternatives are grounded in approver-verified delivered shipment history; operator options can model inventory redistribution, emergency procurement, and a source-attributed route alternative. Entries with the same `combination_name` are evaluated as one bounded combination, with supplied quantities and limits applied to an isolated scenario projection. The resulting comparison is saved with the simulation and displayed on the Digital Twin page.
 
-This phase is deterministic and advisory. ARES does not infer supplier capacity, current quotes, warehouse demand/capacity, or alternate routes, and it does not execute proposed actions. Missing metrics lower score coverage or remain unavailable. See the [digital twin guide](digital-twin.md#recovery-strategy-comparison) for request fields, scoring policy, evidence rules, and assumptions. Source code is implemented locally; the frontend production build and Python syntax checks pass. Authenticated database-backed runtime verification remains pending in the configured PostgreSQL environment.
+This phase is deterministic and advisory. Supplier/material qualification, supplier capacity, quote, contract, and warehouse-capacity records now exist, but recovery simulation does not yet consume them. The simulation does not infer supplier capacity, current quotes, warehouse demand, or alternate routes, and it does not execute proposed actions. Missing metrics lower score coverage or remain unavailable. See the [digital twin guide](digital-twin.md#recovery-strategy-comparison) for request fields, scoring policy, evidence rules, and assumptions. Source code is implemented locally; the frontend production build and Python syntax checks pass. Authenticated database-backed runtime verification remains pending in the configured PostgreSQL environment.
 
 ## Phase 7: outcome tracking and calibration
 
