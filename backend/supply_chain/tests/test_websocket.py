@@ -2,6 +2,7 @@ from datetime import timedelta
 from unittest.mock import patch
 
 from asgiref.sync import async_to_sync
+from channels.db import database_sync_to_async
 from channels.layers import get_channel_layer
 from channels.testing import WebsocketCommunicator
 from django.conf import settings
@@ -12,8 +13,13 @@ from django.utils import timezone
 from rest_framework.authtoken.models import Token
 
 from config.asgi import application
-from supply_chain.consumers import DASHBOARD_GROUP
-from supply_chain.models import DigitalTwinChangeEvent, Supplier
+from supply_chain.models import DigitalTwinChangeEvent, Organization, OrganizationMembership, Supplier
+from supply_chain.tenant_context import organization_dashboard_group
+
+
+@database_sync_to_async
+def _deactivate_membership(organization_id, user_id):
+    OrganizationMembership.objects.filter(organization_id=organization_id, user_id=user_id).update(active=False)
 
 
 @override_settings(CHANNEL_LAYERS={"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}})
@@ -26,6 +32,12 @@ class DashboardWebSocketTests(TransactionTestCase):
             password="a-long-test-password-42",
         )
         self.token = Token.objects.create(user=self.user)
+        self.default_organization = Organization.objects.get(is_default=True, active=True)
+        OrganizationMembership.objects.get_or_create(
+            organization=self.default_organization, user=self.user,
+            defaults={"role": "operator", "active": True},
+        )
+        self.dashboard_group = organization_dashboard_group(str(self.default_organization.pk))
 
     def communicator(self, origin="http://localhost"):
         return WebsocketCommunicator(
@@ -110,7 +122,7 @@ class DashboardWebSocketTests(TransactionTestCase):
             layer = get_channel_layer()
             expected = []
             for sequence in (7, 7, 8):
-                await layer.group_send(DASHBOARD_GROUP, {
+                await layer.group_send(self.dashboard_group, {
                     "type": "dashboard.data_changed",
                     "resource": "shipment",
                     "action": "updated",
@@ -160,7 +172,7 @@ class DashboardWebSocketTests(TransactionTestCase):
             self.assertEqual(await self.authenticate(remaining), {"type": "ready"})
             await disconnected.disconnect()
 
-            await get_channel_layer().group_send(DASHBOARD_GROUP, {
+            await get_channel_layer().group_send(self.dashboard_group, {
                 "type": "dashboard.data_changed",
                 "resource": "supplier",
                 "action": "updated",
@@ -174,16 +186,32 @@ class DashboardWebSocketTests(TransactionTestCase):
 
         async_to_sync(scenario)()
 
+    def test_membership_revocation_closes_an_established_socket(self):
+        async def scenario():
+            communicator = self.communicator()
+            self.assertEqual(await self.authenticate(communicator), {"type": "ready"})
+            await _deactivate_membership(self.default_organization.pk, self.user.pk)
+            await get_channel_layer().group_send(self.dashboard_group, {
+                "type": "dashboard.data_changed", "resource": "supplier",
+                "action": "updated", "sequence": 10, "entity_id": "SUP-1",
+            })
+            close = await communicator.receive_output(timeout=2)
+            self.assertEqual(close["type"], "websocket.close")
+            self.assertEqual(close["code"], 4403)
+            await communicator.wait()
+
+        async_to_sync(scenario)()
+
     def test_database_change_is_broadcast_only_after_transaction_commit(self):
         publisher_observations = []
 
-        def observe_publish(resource, action, sequence=None, entity_id=""):
+        def observe_publish(resource, action, sequence=None, entity_id="", organization_id=None):
             publisher_observations.append((
                 resource,
                 action,
                 sequence,
                 entity_id,
-                DigitalTwinChangeEvent.objects.filter(sequence=sequence).exists(),
+                DigitalTwinChangeEvent.all_objects.filter(sequence=sequence, organization_id=organization_id).exists(),
             ))
 
         with patch("supply_chain.realtime_signals._publish_change", side_effect=observe_publish):

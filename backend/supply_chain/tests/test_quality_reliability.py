@@ -14,6 +14,7 @@ from rest_framework.test import APIRequestFactory, APITestCase
 from config.api_errors import api_exception_handler
 from supply_chain.gdacs_feed import FEED_KEY, sync_gdacs_alerts
 from supply_chain.models import (
+    AgentExecution,
     Disruption,
     ExternalFeed,
     ExternalFeedEvent,
@@ -81,6 +82,48 @@ class FeedReliabilityTests(APITestCase):
         feed.refresh_from_db()
         self.assertEqual(feed.status, "ok")
         self.assertEqual(feed.consecutive_failures, 0)
+
+    @override_settings(
+        ARES_AGENT_GDACS_AUTO_WORKFLOW_ENABLED=True,
+        ARES_AGENT_AUTOMATION_USER_ID="",
+        ARES_AGENT_PROVIDER="openai_responses",
+        ARES_AGENT_MODEL="test-model",
+        ARES_AGENT_API_KEY="private-test-key",
+        ARES_AGENT_API_BASE_URL="https://provider.example.test/v1",
+        ARES_AGENT_EXTERNAL_PROCESSING_ENABLED=True,
+        ARES_AGENT_MAX_COORDINATOR_SPECIALISTS=5,
+        ARES_AGENT_MAX_COORDINATOR_TOOL_CALLS=12,
+        ARES_AGENT_TIMEOUT_SECONDS=30,
+        ARES_AGENT_MAX_TOOL_CALLS=4,
+        ARES_AGENT_MAX_OUTPUT_TOKENS=1200,
+        ARES_AGENT_MAX_PARALLEL_SPECIALISTS=3,
+        ARES_AGENT_MAX_EXECUTION_RETRIES=2,
+    )
+    def test_opted_in_high_risk_gdacs_event_queues_one_reviewable_agent_workflow(self):
+        actor = User.objects.create_user(username="ares-automation", is_staff=True)
+        with override_settings(ARES_AGENT_AUTOMATION_USER_ID=str(actor.pk)):
+            with patch.dict(os.environ, {
+                "ARES_GDACS_MIN_ALERT_LEVEL": "orange",
+                "ARES_GDACS_POLL_INTERVAL_SECONDS": "360",
+                "ARES_RISK_ALERT_SCORE_THRESHOLD": "0",
+            }), self.captureOnCommitCallbacks(execute=True):
+                with patch("supply_chain.gdacs_feed._fetch_feed_items", return_value=_gdacs_item()):
+                    sync_gdacs_alerts()
+
+        execution = AgentExecution.objects.get(trigger_type="gdacs_event")
+        self.assertEqual(execution.requested_by, actor)
+        self.assertEqual(execution.status, "queued")
+        self.assertEqual(execution.agent_id, "coordinator")
+        self.assertEqual(execution.workflow_assessment_snapshot.trigger, "source_event")
+        self.assertIsNotNone(execution.workflow_assessment_snapshot.source_event_id)
+        self.client.force_authenticate(actor)
+        visible = self.client.get("/api/ai/executions/")
+        self.assertEqual(visible.status_code, status.HTTP_200_OK)
+        self.assertEqual(visible.data["executions"][0]["trigger_type"], "gdacs_event")
+        self.assertEqual(
+            visible.data["executions"][0]["trigger_source_event_id"],
+            str(execution.workflow_assessment_snapshot.source_event_id),
+        )
 
 
 class AccessControlReliabilityTests(APITestCase):

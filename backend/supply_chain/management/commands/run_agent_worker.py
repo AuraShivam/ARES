@@ -11,6 +11,7 @@ from django.utils import timezone
 
 from supply_chain.agents.runtime import process_next_agent_execution, recover_stale_agent_executions
 from supply_chain.models import AgentWorkerHeartbeat
+from supply_chain.tenant_context import active_organization_ids, organization_scope
 
 
 logger = logging.getLogger("ares.agent_worker")
@@ -38,11 +39,23 @@ class Command(BaseCommand):
             stop_requested = True
 
         previous_sigterm = signal.signal(signal.SIGTERM, request_stop)
+        organization_cursor = 0
         try:
             while not stop_requested:
                 try:
-                    recovered = recover_stale_agent_executions()
-                    execution = process_next_agent_execution()
+                    organizations = active_organization_ids()
+                    recovered = 0
+                    for organization_id in organizations:
+                        with organization_scope(organization_id):
+                            recovered += recover_stale_agent_executions()
+                    execution = None
+                    ordered_organizations = (organizations[organization_cursor:] + organizations[:organization_cursor]) if organizations else []
+                    for organization_id in ordered_organizations:
+                        with organization_scope(organization_id):
+                            execution = process_next_agent_execution()
+                        if execution is not None:
+                            organization_cursor = (organizations.index(organization_id) + 1) % len(organizations)
+                            break
                     AgentWorkerHeartbeat.objects.filter(worker_id=worker_id).update(heartbeat_at=timezone.now())
                     if recovered:
                         self.stdout.write(f"Recovered {recovered} stale execution(s).")

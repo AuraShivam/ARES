@@ -1,10 +1,12 @@
 import uuid
 from decimal import Decimal
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import models
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db.models import Q
 from django.utils import timezone
+from .tenant_context import current_organization_id, default_organization_id
 from .geospatial import validate_route_geometry
 
 
@@ -17,7 +19,102 @@ class TimestampedModel(models.Model):
         abstract = True
 
 
-class SourceTrackedModel(TimestampedModel):
+class Organization(TimestampedModel):
+    name = models.CharField(max_length=180)
+    slug = models.SlugField(max_length=80, unique=True)
+    active = models.BooleanField(default=True)
+    is_default = models.BooleanField(default=False)
+    is_demo = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ["name"]
+        constraints = [models.UniqueConstraint(fields=["is_default"], condition=Q(is_default=True), name="unique_default_ares_org")]
+
+    def __str__(self):
+        return self.name
+
+
+class OrganizationMembership(TimestampedModel):
+    ROLES = [
+        ("organization_admin", "Organization administrator"),
+        ("supply_chain_manager", "Supply chain manager"),
+        ("risk_analyst", "Risk analyst"),
+        ("procurement_manager", "Procurement manager"),
+        ("operator", "Operator"),
+        ("viewer", "Read-only viewer"),
+    ]
+    organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name="memberships")
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="ares_organization_memberships")
+    role = models.CharField(max_length=32, choices=ROLES, default="operator")
+    active = models.BooleanField(default=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["organization", "user"], name="unique_ares_org_membership")]
+        indexes = [models.Index(fields=["user", "active"], name="ares_org_member_user_idx")]
+
+
+class TenantScopedQuerySet(models.QuerySet):
+    def for_organization(self, organization_id):
+        return self.filter(organization_id=organization_id)
+
+    def bulk_create(self, objs, *args, **kwargs):
+        organization_id = current_organization_id() or default_organization_id()
+        for obj in objs:
+            if obj.organization_id is None:
+                obj.organization_id = organization_id
+            if organization_id and str(obj.organization_id) != str(organization_id):
+                raise ValidationError({"organization": "A bulk write cannot cross the active organization."})
+            obj._validate_tenant_relations()
+        return super().bulk_create(objs, *args, **kwargs)
+
+
+class TenantScopedManager(models.Manager.from_queryset(TenantScopedQuerySet)):
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        organization_id = current_organization_id()
+        if organization_id:
+            return queryset.filter(organization_id=organization_id)
+        # Keep manager/queryset construction safe during Django module import.
+        # The default organization is resolved lazily by SQL, not with a DB
+        # query while serializers and URL modules are being imported.
+        return queryset.filter(organization__is_default=True, organization__active=True)
+
+
+class TenantScopedModel(TimestampedModel):
+    organization = models.ForeignKey(
+        Organization, null=True, blank=True, editable=False, on_delete=models.PROTECT,
+        related_name="%(app_label)s_%(class)s_records",
+    )
+    objects = TenantScopedManager()
+    all_objects = models.Manager()
+
+    class Meta:
+        abstract = True
+
+    def save(self, *args, **kwargs):
+        current_id = current_organization_id()
+        if self.organization_id is None:
+            self.organization_id = current_id or default_organization_id()
+        if current_id and str(self.organization_id) != str(current_id):
+            raise ValidationError({"organization": "A record cannot be written outside the active organization."})
+        self._validate_tenant_relations()
+        super().save(*args, **kwargs)
+
+    def _validate_tenant_relations(self):
+        if self.organization_id is None:
+            return
+        for field in self._meta.concrete_fields:
+            if not field.is_relation or not field.many_to_one or field.name == "organization" or not getattr(self, field.attname, None):
+                continue
+            related_model = field.remote_field.model
+            if not isinstance(related_model, type) or not issubclass(related_model, TenantScopedModel):
+                continue
+            related_org = related_model.all_objects.filter(pk=getattr(self, field.attname)).values_list("organization_id", flat=True).first()
+            if related_org is None or str(related_org) != str(self.organization_id):
+                raise ValidationError({field.name: "Linked records must belong to the same organization."})
+
+
+class SourceTrackedModel(TenantScopedModel):
     source_name = models.CharField(max_length=120, blank=True)
     source_key = models.CharField(max_length=160, blank=True)
     source_updated_at = models.DateTimeField(null=True, blank=True)
@@ -50,7 +147,7 @@ class SupplyChainLocation(SourceTrackedModel):
 
 class Supplier(SourceTrackedModel):
     name = models.CharField(max_length=180)
-    code = models.CharField(max_length=40, unique=True)
+    code = models.CharField(max_length=40)
     country = models.CharField(max_length=80, blank=True)
     region = models.CharField(max_length=100, blank=True)
     latitude = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True, validators=[MinValueValidator(-90), MaxValueValidator(90)])
@@ -65,14 +162,14 @@ class Supplier(SourceTrackedModel):
         constraints = [models.CheckConstraint(
             condition=(Q(latitude__isnull=True, longitude__isnull=True) | Q(latitude__isnull=False, longitude__isnull=False)),
             name="supplier_coordinate_pair",
-        )]
+        ), models.UniqueConstraint(fields=["organization", "code"], name="unique_supplier_code_per_org")]
 
     def __str__(self):
         return f"{self.code} — {self.name}"
 
 
 class Material(SourceTrackedModel):
-    sku = models.CharField(max_length=50, unique=True)
+    sku = models.CharField(max_length=50)
     name = models.CharField(max_length=180)
     category = models.CharField(max_length=100, blank=True)
     unit = models.CharField(max_length=20, default="EA")
@@ -81,6 +178,7 @@ class Material(SourceTrackedModel):
 
     class Meta:
         ordering = ["sku"]
+        constraints = [models.UniqueConstraint(fields=["organization", "sku"], name="unique_material_sku_per_org")]
 
     def __str__(self):
         return f"{self.sku} — {self.name}"
@@ -166,7 +264,7 @@ class SupplierContract(SourceTrackedModel):
 
 
 class Warehouse(SourceTrackedModel):
-    code = models.CharField(max_length=40, unique=True)
+    code = models.CharField(max_length=40)
     name = models.CharField(max_length=160)
     region = models.CharField(max_length=100, blank=True)
     country = models.CharField(max_length=80, blank=True)
@@ -181,7 +279,7 @@ class Warehouse(SourceTrackedModel):
         constraints = [models.CheckConstraint(
             condition=(Q(latitude__isnull=True, longitude__isnull=True) | Q(latitude__isnull=False, longitude__isnull=False)),
             name="warehouse_coordinate_pair",
-        )]
+        ), models.UniqueConstraint(fields=["organization", "code"], name="unique_warehouse_code_per_org")]
 
     def __str__(self):
         return f"{self.code} — {self.name}"
@@ -206,7 +304,7 @@ class WarehouseCapacity(SourceTrackedModel):
 
 
 class DistributionDestination(SourceTrackedModel):
-    code = models.CharField(max_length=40, unique=True)
+    code = models.CharField(max_length=40)
     name = models.CharField(max_length=180)
     destination_type = models.CharField(max_length=40, blank=True)
     location_record = models.ForeignKey(SupplyChainLocation, null=True, blank=True, on_delete=models.SET_NULL, related_name="destinations")
@@ -214,6 +312,7 @@ class DistributionDestination(SourceTrackedModel):
 
     class Meta:
         ordering = ["name"]
+        constraints = [models.UniqueConstraint(fields=["organization", "code"], name="unique_destination_code_per_org")]
 
 
 class Carrier(SourceTrackedModel):
@@ -228,7 +327,7 @@ class Carrier(SourceTrackedModel):
 
     class Meta:
         ordering = ["name"]
-        constraints = [models.UniqueConstraint(fields=["identifier"], condition=~Q(identifier=""), name="unique_carrier_identifier")]
+        constraints = [models.UniqueConstraint(fields=["organization", "identifier"], condition=~Q(identifier=""), name="unique_carrier_identifier")]
 
 
 class Inventory(SourceTrackedModel):
@@ -286,7 +385,7 @@ class InventoryMovement(SourceTrackedModel):
                 name="inventory_movement_direction_valid",
             ),
             models.UniqueConstraint(
-                fields=["source_name", "source_key"],
+                fields=["organization", "source_name", "source_key"],
                 condition=~Q(source_name="") & ~Q(source_key=""),
                 name="unique_inventory_movement_source_key",
             ),
@@ -295,7 +394,7 @@ class InventoryMovement(SourceTrackedModel):
 
 class PurchaseOrder(SourceTrackedModel):
     STATUS = [("draft", "Draft"), ("approved", "Approved"), ("in_transit", "In transit"), ("received", "Received"), ("delayed", "Delayed"), ("cancelled", "Cancelled")]
-    number = models.CharField(max_length=40, unique=True)
+    number = models.CharField(max_length=40)
     supplier = models.ForeignKey(Supplier, on_delete=models.PROTECT, related_name="purchase_orders")
     material = models.ForeignKey(Material, on_delete=models.PROTECT, related_name="purchase_orders")
     quantity = models.DecimalField(max_digits=14, decimal_places=2)
@@ -308,12 +407,13 @@ class PurchaseOrder(SourceTrackedModel):
     class Meta:
         ordering = ["-created_at"]
         constraints = [
+            models.UniqueConstraint(fields=["organization", "number"], name="unique_po_number_per_org"),
             models.CheckConstraint(condition=Q(quantity__gt=0), name="purchase_order_quantity_positive"),
             models.CheckConstraint(condition=Q(unit_price__gte=0), name="purchase_order_price_nonnegative"),
         ]
 
 
-class PurchaseOrderLine(TimestampedModel):
+class PurchaseOrderLine(TenantScopedModel):
     purchase_order = models.ForeignKey(PurchaseOrder, on_delete=models.CASCADE, related_name="lines")
     line_number = models.PositiveSmallIntegerField()
     material = models.ForeignKey(Material, on_delete=models.PROTECT, related_name="purchase_order_lines")
@@ -340,7 +440,7 @@ class Shipment(SourceTrackedModel):
     STATUS = [("planned", "Planned"), ("in_transit", "In transit"), ("delayed", "Delayed"), ("delivered", "Delivered"), ("at_risk", "At risk")]
     OUTCOME_INTERVENTION = [("unknown", "Unknown"), ("none", "No intervention"),
                             ("ares_plan", "ARES response plan applied"), ("external", "External or untracked intervention")]
-    reference = models.CharField(max_length=50, unique=True)
+    reference = models.CharField(max_length=50)
     purchase_order = models.ForeignKey(PurchaseOrder, on_delete=models.CASCADE, related_name="shipments")
     origin = models.CharField(max_length=120)
     destination = models.CharField(max_length=120)
@@ -381,6 +481,7 @@ class Shipment(SourceTrackedModel):
             ),
         ]
         constraints = [
+            models.UniqueConstraint(fields=["organization", "reference"], name="unique_shipment_ref_per_org"),
             models.CheckConstraint(
                 condition=(
                     Q(origin_latitude__isnull=True, origin_longitude__isnull=True)
@@ -480,7 +581,7 @@ class Disruption(SourceTrackedModel):
                 name="disruption_coordinate_pair",
             ),
             models.UniqueConstraint(
-                fields=["source_name", "source_key"],
+                fields=["organization", "source_name", "source_key"],
                 condition=~Q(source_name="") & ~Q(source_key=""),
                 name="unique_disruption_source_key",
             ),
@@ -490,7 +591,7 @@ class Disruption(SourceTrackedModel):
         return self.title
 
 
-class ResponsePlan(TimestampedModel):
+class ResponsePlan(TenantScopedModel):
     STATUS = [
         ("draft", "Draft"),
         ("pending_approval", "Pending approval"),
@@ -547,7 +648,7 @@ class ResponsePlan(TimestampedModel):
         return self.title
 
 
-class ResponseAction(TimestampedModel):
+class ResponseAction(TenantScopedModel):
     ACTION_TYPES = [("manual", "Manual task"), ("webhook", "Configured webhook")]
     STATUS = [
         ("pending", "Pending"),
@@ -575,7 +676,7 @@ class ResponseAction(TimestampedModel):
         ]
 
 
-class ResponseActionExecution(TimestampedModel):
+class ResponseActionExecution(TenantScopedModel):
     MODES = [("dry_run", "Dry run"), ("live", "Live")]
     STATUSES = [
         ("running", "Running"),
@@ -584,7 +685,7 @@ class ResponseActionExecution(TimestampedModel):
         ("failed", "Failed"),
     ]
     action = models.ForeignKey(ResponseAction, on_delete=models.PROTECT, related_name="executions")
-    idempotency_key = models.CharField(max_length=128, unique=True)
+    idempotency_key = models.CharField(max_length=128)
     request_hash = models.CharField(max_length=64)
     adapter = models.CharField(max_length=40)
     mode = models.CharField(max_length=12, choices=MODES)
@@ -599,23 +700,22 @@ class ResponseActionExecution(TimestampedModel):
 
     class Meta:
         ordering = ["-created_at"]
+        constraints = [models.UniqueConstraint(fields=["organization", "idempotency_key"], name="unique_action_exec_idem_org")]
         indexes = [models.Index(fields=["action", "created_at"], name="action_exec_history_idx")]
 
 
-class AuditEvent(models.Model):
-    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+class AuditEvent(TenantScopedModel):
     entity_type = models.CharField(max_length=80)
     entity_id = models.CharField(max_length=80)
     action = models.CharField(max_length=20, choices=[("create", "Create"), ("update", "Update"), ("delete", "Delete")])
     actor = models.CharField(max_length=120, default="anonymous")
     changes = models.JSONField(default=dict, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         ordering = ["-created_at"]
 
 
-class DataImport(TimestampedModel):
+class DataImport(TenantScopedModel):
     ENTITY_TYPES = [
         ("supplier", "Suppliers"),
         ("material", "Materials"),
@@ -644,7 +744,11 @@ class DataImport(TimestampedModel):
         ordering = ["-created_at"]
 
 
-class DataImportRow(models.Model):
+class DataImportRow(TenantScopedModel):
+    # This table predates the shared UUID base model and may already contain
+    # import history keyed by bigint. Keep its primary-key type stable so an
+    # organization migration never attempts an unsafe bigint-to-UUID cast.
+    id = models.BigAutoField(auto_created=True, primary_key=True, serialize=False, verbose_name="ID")
     ACTIONS = [
         ("create", "Will create"),
         ("update", "Will update"),
@@ -661,7 +765,6 @@ class DataImportRow(models.Model):
     errors = models.JSONField(default=list, blank=True)
     raw_data = models.JSONField(default=dict, blank=True)
     record_id = models.UUIDField(null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         ordering = ["row_number"]
@@ -670,7 +773,7 @@ class DataImportRow(models.Model):
         ]
 
 
-class ExternalFeed(TimestampedModel):
+class ExternalFeed(TenantScopedModel):
     STATUS = [
         ("syncing", "Syncing"),
         ("never", "Never synced"),
@@ -679,7 +782,7 @@ class ExternalFeed(TimestampedModel):
         ("failed", "Failed"),
         ("disabled", "Not configured"),
     ]
-    key = models.SlugField(max_length=40, unique=True)
+    key = models.SlugField(max_length=40)
     name = models.CharField(max_length=120)
     enabled = models.BooleanField(default=False)
     status = models.CharField(max_length=16, choices=STATUS, default="never")
@@ -697,9 +800,10 @@ class ExternalFeed(TimestampedModel):
 
     class Meta:
         ordering = ["name"]
+        constraints = [models.UniqueConstraint(fields=["organization", "key"], name="unique_feed_key_per_org")]
 
 
-class ExternalFeedEvent(TimestampedModel):
+class ExternalFeedEvent(TenantScopedModel):
     LIFECYCLE = [
         ("active", "Active"),
         ("cancelled", "Cancelled by source"),
@@ -727,7 +831,7 @@ class ExternalFeedEvent(TimestampedModel):
         ]
 
 
-class RiskAssessmentSnapshot(TimestampedModel):
+class RiskAssessmentSnapshot(TenantScopedModel):
     TRIGGERS = [("manual", "Manual request"), ("source_event", "Source event")]
     disruption = models.ForeignKey(Disruption, on_delete=models.CASCADE, related_name="risk_assessments")
     source_event = models.ForeignKey(
@@ -748,7 +852,7 @@ class RiskAssessmentSnapshot(TimestampedModel):
         ordering = ["-created_at"]
 
 
-class RiskAlert(TimestampedModel):
+class RiskAlert(TenantScopedModel):
     STATUS = [("active", "Active"), ("cleared", "Cleared")]
     disruption = models.ForeignKey(Disruption, on_delete=models.CASCADE, related_name="risk_alerts")
     latest_assessment = models.ForeignKey(
@@ -777,7 +881,7 @@ class RiskAlert(TimestampedModel):
         ]
 
 
-class RiskOutcome(TimestampedModel):
+class RiskOutcome(TenantScopedModel):
     OUTCOMES = [("impact", "Confirmed supply-chain impact"), ("no_impact", "No material impact")]
     INTERVENTION = [("unknown", "Unknown"), ("none", "No intervention"),
                     ("ares_plan", "ARES response plan applied"), ("external", "External or untracked intervention")]
@@ -800,7 +904,69 @@ class RiskOutcome(TimestampedModel):
         ordering = ["-reviewed_at"]
 
 
-class ResponsePlanEffectivenessReview(TimestampedModel):
+class DisruptionImpactOutcome(SourceTrackedModel):
+    """Approver-reviewed outcome for one entity assessed against a disruption."""
+    ENTITY_TYPES = [("supplier", "Supplier"), ("warehouse", "Warehouse"), ("shipment", "Shipment")]
+    OUTCOMES = [
+        ("disrupted", "Disrupted"),
+        ("partially_disrupted", "Partially disrupted"),
+        ("not_disrupted", "Not disrupted"),
+        ("unknown", "Unknown / awaiting verification"),
+    ]
+    disruption = models.ForeignKey(Disruption, on_delete=models.PROTECT, related_name="impact_outcomes")
+    entity_type = models.CharField(max_length=16, choices=ENTITY_TYPES)
+    supplier = models.ForeignKey(Supplier, null=True, blank=True, on_delete=models.PROTECT, related_name="disruption_outcomes")
+    warehouse = models.ForeignKey(Warehouse, null=True, blank=True, on_delete=models.PROTECT, related_name="disruption_outcomes")
+    shipment = models.ForeignKey(Shipment, null=True, blank=True, on_delete=models.PROTECT, related_name="disruption_outcomes")
+    outcome = models.CharField(max_length=24, choices=OUTCOMES)
+    predicted_classification = models.CharField(max_length=32, blank=True)
+    assessment_evidence = models.JSONField(default=dict, blank=True)
+    actual_disruption_at = models.DateTimeField(null=True, blank=True)
+    actual_recovery_at = models.DateTimeField(null=True, blank=True)
+    operational_impact = models.TextField(blank=True)
+    observed_inventory_impact = models.TextField(blank=True)
+    observed_shipment_impact = models.TextField(blank=True)
+    evidence_notes = models.TextField(blank=True)
+    reviewed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="ares_disruption_impact_reviews")
+    reviewed_at = models.DateTimeField(default=timezone.now)
+
+    class Meta:
+        ordering = ["-reviewed_at", "entity_type"]
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    Q(entity_type="supplier", supplier__isnull=False, warehouse__isnull=True, shipment__isnull=True)
+                    | Q(entity_type="warehouse", supplier__isnull=True, warehouse__isnull=False, shipment__isnull=True)
+                    | Q(entity_type="shipment", supplier__isnull=True, warehouse__isnull=True, shipment__isnull=False)
+                ), name="disruption_outcome_entity_type_valid",
+            ),
+            models.CheckConstraint(
+                condition=Q(actual_recovery_at__isnull=True) | Q(actual_disruption_at__isnull=True) | Q(actual_recovery_at__gte=models.F("actual_disruption_at")),
+                name="disruption_outcome_recovery_after_start",
+            ),
+            models.UniqueConstraint(fields=["disruption", "supplier"], condition=Q(supplier__isnull=False), name="unique_disruption_supplier_outcome"),
+            models.UniqueConstraint(fields=["disruption", "warehouse"], condition=Q(warehouse__isnull=False), name="unique_disruption_warehouse_outcome"),
+            models.UniqueConstraint(fields=["disruption", "shipment"], condition=Q(shipment__isnull=False), name="unique_disruption_shipment_outcome"),
+        ]
+
+
+class ResilienceScoreSnapshot(TenantScopedModel):
+    """Versioned explanation and inputs for an operational resilience score."""
+    STATUSES = [("scored", "Scored"), ("partial", "Partial"), ("insufficient_data", "Insufficient data")]
+    methodology_version = models.CharField(max_length=80)
+    status = models.CharField(max_length=24, choices=STATUSES)
+    score = models.DecimalField(max_digits=5, decimal_places=1, null=True, blank=True)
+    data_confidence_percent = models.DecimalField(max_digits=5, decimal_places=1, default=0)
+    component_results = models.JSONField(default=dict)
+    calculated_at = models.DateTimeField(default=timezone.now)
+    calculated_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name="ares_resilience_score_snapshots")
+
+    class Meta:
+        ordering = ["-calculated_at"]
+
+
+class ResponsePlanEffectivenessReview(TenantScopedModel):
     EFFECTIVENESS = [
         ("prevented_impact", "Prevented impact"),
         ("reduced_impact", "Reduced impact"),
@@ -824,7 +990,7 @@ class ResponsePlanEffectivenessReview(TimestampedModel):
         indexes = [models.Index(fields=["response_plan", "reviewed_at"], name="plan_effect_review_idx")]
 
 
-class NotificationDelivery(TimestampedModel):
+class NotificationDelivery(TenantScopedModel):
     STATUSES = [
         ("pending", "Pending"),
         ("sending", "Sending"),
@@ -833,7 +999,7 @@ class NotificationDelivery(TimestampedModel):
         ("failed", "Failed"),
         ("unroutable", "No recipient configured"),
     ]
-    idempotency_key = models.CharField(max_length=64, unique=True)
+    idempotency_key = models.CharField(max_length=64)
     notification_type = models.CharField(max_length=80)
     recipient_email = models.EmailField(blank=True)
     subject = models.CharField(max_length=240)
@@ -848,11 +1014,16 @@ class NotificationDelivery(TimestampedModel):
     class Meta:
         ordering = ["created_at"]
         indexes = [models.Index(fields=["status", "next_attempt_at"], name="notification_due_idx")]
+        constraints = [models.UniqueConstraint(fields=["organization", "idempotency_key"], name="unique_notification_idem_org")]
 
 
 class DigitalTwinChangeEvent(models.Model):
     """Durable, ordered invalidation events used to recover after a socket disconnect."""
     sequence = models.BigAutoField(primary_key=True)
+    organization = models.ForeignKey(Organization, null=True, blank=True, editable=False,
+        on_delete=models.PROTECT, related_name="digital_twin_change_events")
+    objects = TenantScopedManager()
+    all_objects = models.Manager()
     resource = models.CharField(max_length=80)
     entity_id = models.CharField(max_length=80)
     action = models.CharField(max_length=20)
@@ -865,8 +1036,16 @@ class DigitalTwinChangeEvent(models.Model):
         ordering = ["sequence"]
         indexes = [models.Index(fields=["published_at", "sequence"], name="twin_change_pending_idx")]
 
+    def save(self, *args, **kwargs):
+        current_id = current_organization_id()
+        if self.organization_id is None:
+            self.organization_id = current_id or default_organization_id()
+        if current_id and str(self.organization_id) != str(current_id):
+            raise ValidationError({"organization": "A change event cannot be written outside the active organization."})
+        super().save(*args, **kwargs)
 
-class DigitalTwinSimulation(TimestampedModel):
+
+class DigitalTwinSimulation(TenantScopedModel):
     """Persisted what-if result; it never mutates operational records."""
     requested_by = models.ForeignKey(
         settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL,
@@ -881,7 +1060,7 @@ class DigitalTwinSimulation(TimestampedModel):
         ordering = ["-created_at"]
 
 
-class AgentExecution(TimestampedModel):
+class AgentExecution(TenantScopedModel):
     """Auditable metadata and validated output for one bounded AI invocation."""
 
     AGENT_IDS = [
@@ -891,6 +1070,7 @@ class AgentExecution(TimestampedModel):
         ("logistics_intelligence", "Logistics intelligence"),
         ("procurement_intelligence", "Procurement intelligence"),
         ("coordinator", "Coordinator"),
+        ("evaluator", "Evidence evaluator"),
     ]
     STATUSES = [
         ("queued", "Queued"),
@@ -900,6 +1080,7 @@ class AgentExecution(TimestampedModel):
         ("failed", "Failed"),
         ("cancelled", "Cancelled"),
     ]
+    TRIGGER_TYPES = [("user", "User initiated"), ("gdacs_event", "GDACS event")]
 
     requested_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -916,6 +1097,7 @@ class AgentExecution(TimestampedModel):
         RiskAssessmentSnapshot, null=True, blank=True, on_delete=models.PROTECT,
         related_name="ares_agent_workflows",
     )
+    trigger_type = models.CharField(max_length=20, choices=TRIGGER_TYPES, default="user")
     agent_id = models.CharField(max_length=40, choices=AGENT_IDS)
     prompt_version = models.CharField(max_length=40, blank=True)
     policy_version = models.CharField(max_length=40, blank=True)
@@ -977,10 +1159,14 @@ class AgentWorkerHeartbeat(TimestampedModel):
         ordering = ["worker_id"]
 
 
-class AgentExecutionStep(TimestampedModel):
+class AgentExecutionStep(TenantScopedModel):
     """Auditable specialist or coordinator stage within one agent execution."""
 
-    KINDS = [("specialist", "Specialist analysis"), ("coordination", "Coordinator synthesis")]
+    KINDS = [
+        ("specialist", "Specialist analysis"),
+        ("coordination", "Coordinator synthesis"),
+        ("evaluation", "Evidence evaluation"),
+    ]
     STATUSES = [
         ("running", "Running"), ("succeeded", "Succeeded"),
         ("failed", "Failed"), ("skipped", "Skipped"), ("cancelled", "Cancelled"),
@@ -1013,7 +1199,7 @@ class AgentExecutionStep(TimestampedModel):
         indexes = [models.Index(fields=["execution", "status"], name="agent_step_exec_status_idx")]
 
 
-class PredictiveEvaluationRun(TimestampedModel):
+class PredictiveEvaluationRun(TenantScopedModel):
     """Persisted, chronological model evaluation; does not mutate supply-chain records."""
 
     MODEL_TYPES = [
@@ -1056,7 +1242,7 @@ class PredictiveEvaluationRun(TimestampedModel):
         ]
 
 
-class ShipmentRiskPredictionSnapshot(TimestampedModel):
+class ShipmentRiskPredictionSnapshot(TenantScopedModel):
     """Immutable point-in-time shipment prediction retained for later verified scoring."""
     prediction_fingerprint = models.CharField(max_length=64)
     shipment = models.ForeignKey(

@@ -7,3 +7,6 @@ class SupplyChainConfig(AppConfig):
 
     def ready(self):
         from . import realtime_signals  # noqa: F401
+        from .tenant_signals import connect_tenant_signals
+
+        connect_tenant_signals()

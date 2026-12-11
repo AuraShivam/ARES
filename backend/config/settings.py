@@ -20,6 +20,7 @@ INSTALLED_APPS = [
     "channels", "corsheaders", "rest_framework", "rest_framework.authtoken", "supply_chain.apps.SupplyChainConfig",
 ]
 MIDDLEWARE = [
+    "supply_chain.middleware.OrganizationContextMiddleware",
     "django.middleware.security.SecurityMiddleware", "whitenoise.middleware.WhiteNoiseMiddleware",
     "corsheaders.middleware.CorsMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware", "django.middleware.common.CommonMiddleware",
@@ -109,9 +110,12 @@ SECURE_HSTS_INCLUDE_SUBDOMAINS = os.getenv("DJANGO_SECURE_HSTS_INCLUDE_SUBDOMAIN
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [
         "supply_chain.authentication.ExpiringTokenAuthentication",
-        "rest_framework.authentication.SessionAuthentication",
+        "supply_chain.authentication.OrganizationSessionAuthentication",
     ],
-    "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.IsAuthenticated"],
+    "DEFAULT_PERMISSION_CLASSES": [
+        "rest_framework.permissions.IsAuthenticated",
+        "supply_chain.permissions.OrganizationRolePermission",
+    ],
     "DEFAULT_PAGINATION_CLASS": "rest_framework.pagination.PageNumberPagination",
     "PAGE_SIZE": 100,
     "DEFAULT_RENDERER_CLASSES": (
@@ -140,6 +144,13 @@ ARES_AGENT_MAX_COORDINATOR_SPECIALISTS = max(1, min(5, int(os.getenv("ARES_AGENT
 ARES_AGENT_MAX_COORDINATOR_TOOL_CALLS = max(1, min(40, int(os.getenv("ARES_AGENT_MAX_COORDINATOR_TOOL_CALLS", "12"))))
 ARES_AGENT_MAX_PARALLEL_SPECIALISTS = max(1, min(5, int(os.getenv("ARES_AGENT_MAX_PARALLEL_SPECIALISTS", "3"))))
 ARES_AGENT_MAX_EXECUTION_RETRIES = max(0, min(5, int(os.getenv("ARES_AGENT_MAX_EXECUTION_RETRIES", "2"))))
+ARES_AGENT_GDACS_AUTO_WORKFLOW_ENABLED = os.getenv("ARES_AGENT_GDACS_AUTO_WORKFLOW_ENABLED", "false").lower() == "true"
+ARES_AGENT_AUTOMATION_USER_ID = os.getenv("ARES_AGENT_AUTOMATION_USER_ID", "").strip()
+ARES_RESILIENCE_SCORE_WEIGHTS = json.loads(os.getenv(
+    "ARES_RESILIENCE_SCORE_WEIGHTS",
+    '{"supplier_diversification":20,"inventory_resilience":25,"logistics_resilience":15,"geographic_exposure":20,"recovery_readiness":20}',
+))
+ARES_ALLOW_SYNTHETIC_DATA = os.getenv("ARES_ALLOW_SYNTHETIC_DATA", "false").lower() == "true"
 ARES_ACTION_EXECUTION_ENABLED = os.getenv("ARES_ACTION_EXECUTION_ENABLED", "false").lower() == "true"
 EMAIL_BACKEND = os.getenv("EMAIL_BACKEND", "django.core.mail.backends.smtp.EmailBackend")
 EMAIL_HOST = os.getenv("EMAIL_HOST", "")

@@ -40,6 +40,8 @@ GitHub is appropriate for the repository, collaboration, and build automation. G
 - `gdacs-worker` continuously polls GDACS using the configured interval.
 - `digital-twin-retry-worker` retries any durable WebSocket invalidation that could not be published; clients can also recover with the sequence-based changes API.
 - `agent-worker` claims durable AI executions from PostgreSQL, runs bounded specialist workflows, retries transient failures, and recovers stale executions. Queue submissions remain pending if this service is stopped.
+
+GDACS-triggered agent analysis is off by default. Enable it only after explicitly approving external provider processing: configure the provider, set `ARES_AGENT_EXTERNAL_PROCESSING_ENABLED=true`, set `ARES_AGENT_GDACS_AUTO_WORKFLOW_ENABLED=true`, and set `ARES_AGENT_AUTOMATION_USER_ID` to an active ARES staff account. High-risk GDACS event assessments then queue advisory coordinator runs for review. The runs do not simulate, approve, or execute actions automatically.
 - `notification-worker` is opt-in under the `notifications` Compose profile. It exits without modifying queued notifications while email delivery is disabled.
 - `backup-worker` uses PostgreSQL's custom archive format, validates each dump, rotates local copies, and reports unhealthy when no recent dump exists.
 - In production, PostgreSQL and Redis are external managed/private services. The local demo includes both as isolated Compose services.

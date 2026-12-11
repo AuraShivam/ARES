@@ -9,7 +9,7 @@ from rest_framework import serializers
 from .geospatial import MAX_ROUTE_GEOMETRY_POSITIONS, normalize_geojson_geometry
 
 from .models import (
-    AuditEvent, Disruption, Inventory, InventoryMovement, Material, PurchaseOrder,
+    AuditEvent, Disruption, DisruptionImpactOutcome, Inventory, InventoryMovement, Material, PurchaseOrder,
     NotificationDelivery, PurchaseOrderLine, ResponseAction, ResponseActionExecution,
     ResponsePlan, RiskAlert, RiskAssessmentSnapshot, RiskOutcome, Shipment, Supplier, Warehouse,
     PredictiveEvaluationRun, ResponsePlanEffectivenessReview, ShipmentRiskPredictionSnapshot,
@@ -224,6 +224,12 @@ class InventorySerializer(serializers.ModelSerializer):
         fields = "__all__"
         read_only_fields = ("source_name", "source_key", "source_updated_at")
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Bind related-object choices after the authenticated request has selected
+        # its organization; class-level querysets would capture the default org.
+        self.fields["warehouse"].queryset = Warehouse.objects.all()
+
     def validate(self, attrs):
         warehouse = attrs.get("warehouse", getattr(self.instance, "warehouse", None))
         location = attrs.get("location", getattr(self.instance, "location", ""))
@@ -308,6 +314,10 @@ class PurchaseOrderSerializer(serializers.ModelSerializer):
         model = PurchaseOrder
         fields = "__all__"
         read_only_fields = ("source_name", "source_key", "source_updated_at")
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["material"].queryset = Material.objects.all()
 
     def validate(self, attrs):
         lines = attrs.get("lines")
@@ -714,6 +724,31 @@ class RiskOutcomeUpsertSerializer(serializers.Serializer):
     assessment_snapshot_id = serializers.UUIDField(required=False, allow_null=True)
     response_plan_id = serializers.UUIDField(required=False, allow_null=True)
     intervention_status = serializers.ChoiceField(choices=RiskOutcome.INTERVENTION, default="unknown")
+
+
+class DisruptionImpactOutcomeRequestSerializer(serializers.Serializer):
+    disruption_id = serializers.UUIDField()
+    entity_type = serializers.ChoiceField(choices=DisruptionImpactOutcome.ENTITY_TYPES)
+    entity_id = serializers.UUIDField()
+    outcome = serializers.ChoiceField(choices=DisruptionImpactOutcome.OUTCOMES)
+    actual_disruption_at = serializers.DateTimeField(required=False, allow_null=True)
+    actual_recovery_at = serializers.DateTimeField(required=False, allow_null=True)
+    operational_impact = serializers.CharField(max_length=10000, required=False, allow_blank=True)
+    observed_inventory_impact = serializers.CharField(max_length=5000, required=False, allow_blank=True)
+    observed_shipment_impact = serializers.CharField(max_length=5000, required=False, allow_blank=True)
+    evidence_notes = serializers.CharField(max_length=10000, required=False, allow_blank=True)
+    source_name = serializers.CharField(max_length=120, required=False, allow_blank=True)
+    source_key = serializers.CharField(max_length=160, required=False, allow_blank=True)
+
+    def validate(self, attrs):
+        if attrs.get("outcome") in {"disrupted", "partially_disrupted", "not_disrupted"}:
+            if not attrs.get("source_name", "").strip() or not attrs.get("evidence_notes", "").strip():
+                raise serializers.ValidationError({"evidence_notes": "Verified outcomes require a source and evidence notes."})
+        start = attrs.get("actual_disruption_at")
+        recovery = attrs.get("actual_recovery_at")
+        if start and recovery and recovery < start:
+            raise serializers.ValidationError({"actual_recovery_at": "Recovery cannot precede the actual disruption."})
+        return attrs
 
 
 class ResponsePlanEffectivenessRequestSerializer(serializers.Serializer):

@@ -22,8 +22,9 @@ from .models import (
     ResponsePlanEffectivenessReview, Shipment, Supplier, Warehouse, Carrier,
     DistributionDestination, ShipmentLine, ShipmentMilestone, ShipmentQualityRecord,
     SupplierCapacity, SupplierContract, SupplierMaterial, SupplierQuote,
-    SupplyChainLocation, WarehouseCapacity,
+    SupplyChainLocation, WarehouseCapacity, OrganizationMembership,
 )
+from .tenant_context import set_current_organization_id
 from .predictive_risk import predictive_risk_report
 from .demand_forecast import HORIZONS, demand_forecast_report
 from .risk_workflow import assess_and_record, risk_calibration_report, risk_configuration
@@ -47,7 +48,7 @@ from .serializers import (
     SupplierMaterialSerializer, SupplierQuoteSerializer, SupplyChainLocationSerializer,
     WarehouseCapacitySerializer,
 )
-from .permissions import IsSupplyChainApprover
+from .permissions import IsSupplyChainApprover, OrganizationRolePermission
 from .gdacs_feed import FEED_KEY
 from .geospatial import MAX_EVENT_GEOMETRY_POSITIONS, MAX_ROUTE_GEOMETRY_POSITIONS, normalize_geojson_geometry
 from .supplier_intelligence import carrier_performance, evaluate_supplier_alternatives, supplier_performance
@@ -72,6 +73,14 @@ def _map_geometry(value, allowed_types, max_positions):
 
 
 class AuditMixin:
+    def get_permissions(self):
+        permissions = super().get_permissions()
+        if self.request.method not in {"GET", "HEAD", "OPTIONS"} and not any(
+            isinstance(permission, OrganizationRolePermission) for permission in permissions
+        ):
+            permissions.append(OrganizationRolePermission())
+        return permissions
+
     def _audit_actor(self):
         user = getattr(self.request, "user", None)
         return user.get_username() if user and user.is_authenticated else "local-demo"
@@ -110,12 +119,39 @@ class AuditMixin:
         )
 
 
-class AuditedModelViewSet(AuditMixin, viewsets.ModelViewSet):
+class OrganizationScopedQuerysetMixin:
+    """Apply request-selected tenancy at request time, not module import time."""
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        try:
+            queryset.model._meta.get_field("organization")
+        except Exception:
+            return queryset
+        organization = getattr(self.request, "ares_organization", None)
+        if organization is None and getattr(self.request.user, "is_authenticated", False):
+            memberships = OrganizationMembership.objects.filter(
+                user=self.request.user, active=True, organization__active=True,
+            ).select_related("organization")
+            organization = memberships.filter(organization__is_default=True).first()
+            if organization is None:
+                rows = list(memberships[:2])
+                organization = rows[0] if len(rows) == 1 else None
+            if organization is not None:
+                organization = organization.organization
+                self.request.ares_organization = organization
+                set_current_organization_id(organization.pk)
+        if organization is None:
+            return queryset.none()
+        return queryset.filter(organization_id=organization.pk)
+
+
+class AuditedModelViewSet(OrganizationScopedQuerysetMixin, AuditMixin, viewsets.ModelViewSet):
     pass
 
 
 class SupplierViewSet(AuditedModelViewSet):
-    queryset = Supplier.objects.select_related("location_record").all()
+    queryset = Supplier.all_objects.select_related("location_record").all()
     serializer_class = SupplierSerializer
 
     @action(detail=True, methods=["get"], url_path="performance")
@@ -137,52 +173,52 @@ class SupplierViewSet(AuditedModelViewSet):
 
 
 class SupplyChainLocationViewSet(AuditedModelViewSet):
-    queryset = SupplyChainLocation.objects.all()
+    queryset = SupplyChainLocation.all_objects.all()
     serializer_class = SupplyChainLocationSerializer
 
 
 class SupplierMaterialViewSet(AuditedModelViewSet):
-    queryset = SupplierMaterial.objects.select_related("supplier", "material").all()
+    queryset = SupplierMaterial.all_objects.select_related("supplier", "material").all()
     serializer_class = SupplierMaterialSerializer
 
 
 class SupplierCapacityViewSet(AuditedModelViewSet):
-    queryset = SupplierCapacity.objects.select_related("supplier", "material").all()
+    queryset = SupplierCapacity.all_objects.select_related("supplier", "material").all()
     serializer_class = SupplierCapacitySerializer
 
 
 class SupplierQuoteViewSet(AuditedModelViewSet):
-    queryset = SupplierQuote.objects.select_related("supplier", "material").all()
+    queryset = SupplierQuote.all_objects.select_related("supplier", "material").all()
     serializer_class = SupplierQuoteSerializer
 
 
 class SupplierContractViewSet(AuditedModelViewSet):
-    queryset = SupplierContract.objects.select_related("supplier", "material").all()
+    queryset = SupplierContract.all_objects.select_related("supplier", "material").all()
     serializer_class = SupplierContractSerializer
 
 
 class MaterialViewSet(AuditedModelViewSet):
-    queryset = Material.objects.select_related("preferred_supplier").all()
+    queryset = Material.all_objects.select_related("preferred_supplier").all()
     serializer_class = MaterialSerializer
 
 
 class WarehouseViewSet(AuditedModelViewSet):
-    queryset = Warehouse.objects.select_related("location_record").all()
+    queryset = Warehouse.all_objects.select_related("location_record").all()
     serializer_class = WarehouseSerializer
 
 
 class WarehouseCapacityViewSet(AuditedModelViewSet):
-    queryset = WarehouseCapacity.objects.select_related("warehouse", "material").all()
+    queryset = WarehouseCapacity.all_objects.select_related("warehouse", "material").all()
     serializer_class = WarehouseCapacitySerializer
 
 
 class DistributionDestinationViewSet(AuditedModelViewSet):
-    queryset = DistributionDestination.objects.select_related("location_record").all()
+    queryset = DistributionDestination.all_objects.select_related("location_record").all()
     serializer_class = DistributionDestinationSerializer
 
 
 class CarrierViewSet(AuditedModelViewSet):
-    queryset = Carrier.objects.all()
+    queryset = Carrier.all_objects.all()
     serializer_class = CarrierSerializer
 
     @action(detail=True, methods=["get"], url_path="performance")
@@ -191,12 +227,12 @@ class CarrierViewSet(AuditedModelViewSet):
 
 
 class InventoryViewSet(AuditedModelViewSet):
-    queryset = Inventory.objects.select_related("material", "warehouse").all()
+    queryset = Inventory.all_objects.select_related("material", "warehouse").all()
     serializer_class = InventorySerializer
 
 
 class PurchaseOrderViewSet(AuditedModelViewSet):
-    queryset = PurchaseOrder.objects.select_related("supplier", "material").prefetch_related("lines__material").all()
+    queryset = PurchaseOrder.all_objects.select_related("supplier", "material").prefetch_related("lines__material").all()
     serializer_class = PurchaseOrderSerializer
 
     def perform_destroy(self, instance):
@@ -205,19 +241,19 @@ class PurchaseOrderViewSet(AuditedModelViewSet):
         super().perform_destroy(instance)
 
 
-class PurchaseOrderLineViewSet(viewsets.ReadOnlyModelViewSet):
-    queryset = PurchaseOrderLine.objects.select_related("purchase_order", "material").all()
+class PurchaseOrderLineViewSet(OrganizationScopedQuerysetMixin, viewsets.ReadOnlyModelViewSet):
+    queryset = PurchaseOrderLine.all_objects.select_related("purchase_order", "material").all()
     serializer_class = PurchaseOrderLineSerializer
 
 
-class InventoryMovementViewSet(AuditMixin, mixins.CreateModelMixin, mixins.ListModelMixin,
+class InventoryMovementViewSet(OrganizationScopedQuerysetMixin, AuditMixin, mixins.CreateModelMixin, mixins.ListModelMixin,
                                mixins.RetrieveModelMixin, viewsets.GenericViewSet):
-    queryset = InventoryMovement.objects.select_related("inventory__material", "inventory__warehouse").all()
+    queryset = InventoryMovement.all_objects.select_related("inventory__material", "inventory__warehouse").all()
     serializer_class = InventoryMovementSerializer
 
 
 class ShipmentViewSet(AuditedModelViewSet):
-    queryset = Shipment.objects.select_related(
+    queryset = Shipment.all_objects.select_related(
         "purchase_order", "origin_warehouse", "destination_warehouse", "destination_record", "carrier_record"
     ).prefetch_related("lines__purchase_order_line__material", "milestones").all()
     serializer_class = ShipmentSerializer
@@ -273,7 +309,7 @@ class ShipmentViewSet(AuditedModelViewSet):
 
 
 class ShipmentLineViewSet(AuditedModelViewSet):
-    queryset = ShipmentLine.objects.select_related(
+    queryset = ShipmentLine.all_objects.select_related(
         "shipment", "purchase_order_line__purchase_order", "purchase_order_line__material"
     ).prefetch_related("quality_records").all()
     serializer_class = ShipmentLineSerializer
@@ -285,7 +321,7 @@ class ShipmentLineViewSet(AuditedModelViewSet):
 
 
 class ShipmentMilestoneViewSet(AuditedModelViewSet):
-    queryset = ShipmentMilestone.objects.select_related("shipment").all()
+    queryset = ShipmentMilestone.all_objects.select_related("shipment").all()
     serializer_class = ShipmentMilestoneSerializer
 
     def create(self, request, *args, **kwargs):
@@ -303,7 +339,7 @@ class ShipmentMilestoneViewSet(AuditedModelViewSet):
 
 
 class ShipmentQualityRecordViewSet(AuditedModelViewSet):
-    queryset = ShipmentQualityRecord.objects.select_related(
+    queryset = ShipmentQualityRecord.all_objects.select_related(
         "shipment_line__shipment__purchase_order__supplier", "shipment_line__purchase_order_line__material"
     ).all()
     serializer_class = ShipmentQualityRecordSerializer
@@ -316,7 +352,7 @@ class ShipmentQualityRecordViewSet(AuditedModelViewSet):
 
 
 class DisruptionViewSet(AuditedModelViewSet):
-    queryset = Disruption.objects.select_related("affected_supplier", "affected_shipment").all()
+    queryset = Disruption.all_objects.select_related("affected_supplier", "affected_shipment").all()
     serializer_class = DisruptionSerializer
 
     def perform_destroy(self, instance):
@@ -325,25 +361,27 @@ class DisruptionViewSet(AuditedModelViewSet):
         super().perform_destroy(instance)
 
 
-class AuditEventViewSet(viewsets.ReadOnlyModelViewSet):
-    queryset = AuditEvent.objects.all()
+class AuditEventViewSet(OrganizationScopedQuerysetMixin, viewsets.ReadOnlyModelViewSet):
+    queryset = AuditEvent.all_objects.all()
     serializer_class = AuditEventSerializer
 
 
-class RiskAssessmentViewSet(viewsets.ReadOnlyModelViewSet):
+class RiskAssessmentViewSet(OrganizationScopedQuerysetMixin, viewsets.ReadOnlyModelViewSet):
+    queryset = RiskAssessmentSnapshot.all_objects.select_related("disruption", "source_event").all()
     serializer_class = RiskAssessmentSnapshotSerializer
 
     def get_queryset(self):
-        queryset = RiskAssessmentSnapshot.objects.select_related("disruption", "source_event").all()
+        queryset = super().get_queryset().select_related("disruption", "source_event")
         disruption_id = self.request.query_params.get("disruption_id")
         return queryset.filter(disruption_id=disruption_id) if disruption_id else queryset
 
 
-class RiskAlertViewSet(viewsets.ReadOnlyModelViewSet):
+class RiskAlertViewSet(OrganizationScopedQuerysetMixin, viewsets.ReadOnlyModelViewSet):
+    queryset = RiskAlert.all_objects.select_related("disruption", "latest_assessment").all()
     serializer_class = RiskAlertSerializer
 
     def get_queryset(self):
-        queryset = RiskAlert.objects.select_related("disruption", "latest_assessment").all()
+        queryset = super().get_queryset().select_related("disruption", "latest_assessment")
         alert_status = self.request.query_params.get("status")
         disruption_id = self.request.query_params.get("disruption_id")
         if alert_status in {"active", "cleared"}:
@@ -353,11 +391,12 @@ class RiskAlertViewSet(viewsets.ReadOnlyModelViewSet):
         return queryset
 
 
-class NotificationDeliveryViewSet(viewsets.ReadOnlyModelViewSet):
+class NotificationDeliveryViewSet(OrganizationScopedQuerysetMixin, viewsets.ReadOnlyModelViewSet):
+    queryset = NotificationDelivery.all_objects.all()
     serializer_class = NotificationDeliverySerializer
 
     def get_queryset(self):
-        queryset = NotificationDelivery.objects.all()
+        queryset = super().get_queryset()
         user = self.request.user
         can_view_outbox = user.is_staff or user.groups.filter(name="ares_approvers").exists()
         if not can_view_outbox and not user.email:
@@ -370,16 +409,16 @@ class NotificationDeliveryViewSet(viewsets.ReadOnlyModelViewSet):
         return queryset.order_by("-created_at")
 
 
-class ResponsePlanViewSet(AuditMixin, mixins.CreateModelMixin, mixins.ListModelMixin,
+class ResponsePlanViewSet(OrganizationScopedQuerysetMixin, AuditMixin, mixins.CreateModelMixin, mixins.ListModelMixin,
                           mixins.RetrieveModelMixin, mixins.UpdateModelMixin, viewsets.GenericViewSet):
-    queryset = ResponsePlan.objects.select_related("disruption", "created_by", "assessment_snapshot").prefetch_related(
+    queryset = ResponsePlan.all_objects.select_related("disruption", "created_by", "assessment_snapshot").prefetch_related(
         "actions__executions", "effectiveness_reviews__risk_outcome",
     ).all()
     serializer_class = ResponsePlanSerializer
 
     def get_permissions(self):
         if self.action in {"approve", "reject", "review_effectiveness"}:
-            return [IsSupplyChainApprover()]
+            return [IsSupplyChainApprover(), OrganizationRolePermission()]
         return super().get_permissions()
 
     @transaction.atomic
@@ -533,9 +572,9 @@ class ResponsePlanViewSet(AuditMixin, mixins.CreateModelMixin, mixins.ListModelM
         return self._transition_response(pk, transition, "plan_cancelled", "Response plan was cancelled with a recorded reason.")
 
 
-class ResponseActionViewSet(AuditMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin,
+class ResponseActionViewSet(OrganizationScopedQuerysetMixin, AuditMixin, mixins.ListModelMixin, mixins.RetrieveModelMixin,
                             mixins.UpdateModelMixin, viewsets.GenericViewSet):
-    queryset = ResponseAction.objects.select_related("plan", "plan__disruption", "plan__created_by").prefetch_related("executions").all()
+    queryset = ResponseAction.all_objects.select_related("plan", "plan__disruption", "plan__created_by").prefetch_related("executions").all()
     serializer_class = ResponseActionSerializer
     http_method_names = ["get", "patch", "post", "head", "options"]
 

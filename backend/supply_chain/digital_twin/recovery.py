@@ -7,9 +7,14 @@ from decimal import Decimal
 import math
 from statistics import median
 
+from django.db.models import Q
 from django.utils import timezone
 
-from supply_chain.models import Inventory, Material, PurchaseOrder, Shipment, Supplier, Warehouse
+from supply_chain.models import (
+    Inventory, Material, PurchaseOrder, Shipment, Supplier, SupplierCapacity,
+    SupplierContract, SupplierMaterial, SupplierQuote, Warehouse,
+    WarehouseCapacity,
+)
 
 
 DEFAULT_RANKING_WEIGHTS = {
@@ -200,11 +205,10 @@ def compare_recovery_options(scenario, target, materials, projections):
         projection = projection_by_id.get(str(material_id))
         gap = _scenario_gap(projection) if projection else Decimal("0")
         metrics = {"recovery_days": profile["median_observed_lead_days"],
-                   "estimated_cost": None, "currency": profile["historical_cost_currency"],
-                   "cost_basis": "historical_verified_purchase_order_price",
+                   "estimated_cost": None, "currency": None,
+                   "cost_basis": None,
                    "supplier_risk_score": supplier.risk_score}
-        if profile["historical_unit_cost"] is not None and gap > 0:
-            metrics["estimated_cost"] = str((_decimal(profile["historical_unit_cost"]) * gap).quantize(Decimal("0.01")))
+        current_terms = _verified_supplier_terms(supplier, material, gap) if gap > 0 else None
         candidate = {
             "id": f"verified-supplier:{material_id}:{supplier_id}",
             "strategy_type": "emergency_procurement",
@@ -215,9 +219,10 @@ def compare_recovery_options(scenario, target, materials, projections):
                          "status": supplier.status, "risk_score": supplier.risk_score},
             "metrics": metrics,
             "evidence": {**profile, "basis": "ARES approver-verified delivered shipment history",
+                         "current_operational_terms": current_terms,
                          "scenario_gap_quantity": str(gap) if gap > 0 else None},
             "limitations": ["A historical verified delivery does not confirm current supplier capacity or willingness.",
-                            "Any cost is based on past purchase records, not a current quote."],
+                            "Historical prices are not used as current recovery costs; a verified current quote or contract is required."],
         }
         automatic_candidate_count += 1
         if automatic_candidate_count <= MAX_AUTOMATIC_CANDIDATES:
@@ -346,6 +351,29 @@ def _simulate_redistribution(scenario, target, option, material_by_id, projectio
     available = max(Decimal("0"), state["available"] - state["used"])
     if quantity > available:
         raise ValueError(f"Combined transfer quantity exceeds the source balance available under the selected buffer policy ({available}).")
+    capacity_record = _current_warehouse_capacity(destination, material)
+    capacity_evidence = {"status": "unknown", "free_quantity": None, "unit": material.unit, "verified_at": None, "source": None}
+    capacity_limitations = []
+    if capacity_record:
+        capacity_unit = capacity_record.unit or material.unit
+        if capacity_unit.casefold() != material.unit.casefold():
+            capacity_evidence.update({"status": "unit_mismatch", "unit": capacity_unit,
+                                      "verified_at": capacity_record.verified_at,
+                                      "source": capacity_record.source_name or None})
+            capacity_limitations.append("Destination capacity has a different unit and cannot be compared without a verified conversion.")
+        else:
+            existing = Inventory.objects.filter(warehouse=destination, material=material).values_list("quantity", flat=True).first() or Decimal("0")
+            free = max(Decimal("0"), capacity_record.capacity_quantity - capacity_record.reserved_quantity - existing)
+            capacity_evidence.update({"status": "verified", "free_quantity": str(free), "unit": capacity_unit,
+                                      "verified_at": capacity_record.verified_at,
+                                      "source": capacity_record.source_name or None,
+                                      "capacity_quantity": str(capacity_record.capacity_quantity),
+                                      "reserved_quantity": str(capacity_record.reserved_quantity),
+                                      "existing_on_hand": str(existing)})
+            if quantity > free:
+                raise ValueError(f"Transfer quantity exceeds verified free destination capacity ({free} {capacity_unit}).")
+    else:
+        capacity_limitations.append("No current verified material-specific destination capacity is recorded; destination capacity remains unknown.")
     state["used"] += quantity
     projection = projection_by_id[material_id]
     recovered = quantity if scenario_warehouse_failure else Decimal("0")
@@ -367,11 +395,12 @@ def _simulate_redistribution(scenario, target, option, material_by_id, projectio
         "destination_warehouse": {"id": str(destination.pk), "code": destination.code, "name": destination.name},
         "metrics": metrics,
         "result": {"quantity_transferred": str(quantity), "network_available_quantity_recovered": str(recovered),
-                   "destination_capacity_modeled": False},
+                   "destination_capacity_modeled": capacity_evidence["status"] == "verified"},
         "evidence": {"source_on_hand": str(inventory.quantity), "source_reorder_point": str(inventory.reorder_point),
                      "reorder_buffer_released": bool(option.get("release_reorder_buffer")) and not scenario_warehouse_failure,
+                     "destination_capacity": capacity_evidence,
                      "source_reference": option["source_reference"]},
-        "limitations": (["For a warehouse-failure scenario, this assumes stock can be moved before the site becomes unavailable."] if scenario_warehouse_failure else
+        "limitations": capacity_limitations + (["For a warehouse-failure scenario, this assumes stock can be moved before the site becomes unavailable."] if scenario_warehouse_failure else
                         ["This transfer changes location only; network-wide stock totals do not increase.",
                          "ARES has no location-specific demand allocation, so incremental fulfilment coverage cannot be calculated."]),
     }
@@ -392,6 +421,18 @@ def _simulate_procurement(scenario, option, material_by_id, projection_by_id, pr
         raise ValueError("Emergency procurement requires at least one approver-verified delivered shipment for this supplier/material pair.")
     projection = projection_by_id[material_id]
     quantity = _decimal(option["quantity"])
+    terms = _verified_supplier_terms(supplier, material, quantity)
+    if terms["qualification"]["status"] == "ineligible":
+        raise ValueError("Supplier has a verified inactive or incompatible material qualification.")
+    minimum = _decimal(terms["minimum_order_quantity"])
+    maximum = _decimal(terms["maximum_order_quantity"])
+    if minimum is not None and quantity < minimum:
+        raise ValueError(f"Procurement quantity is below the verified minimum order quantity ({minimum} {material.unit}).")
+    if maximum is not None and quantity > maximum:
+        raise ValueError(f"Procurement quantity exceeds the verified maximum order quantity ({maximum} {material.unit}).")
+    capacity = terms["capacity"]
+    if capacity["status"] == "confirmed" and _decimal(capacity["net_quantity"]) < quantity:
+        raise ValueError(f"Procurement quantity exceeds latest verified net supplier capacity ({capacity['net_quantity']} {capacity['unit']}).")
     lead_days = option["lead_time_days"]
     arrival_date = timezone.localdate() + timedelta(days=lead_days)
     by_horizon = arrival_date <= horizon_end
@@ -399,14 +440,29 @@ def _simulate_procurement(scenario, option, material_by_id, projection_by_id, pr
     if by_horizon:
         _apply_available_delta(projection, quantity)
     profile = _profile_summary(history)
-    unit_cost = _decimal(option.get("estimated_unit_cost"))
-    cost_basis = "operator-supplied current estimate"
-    currency = option.get("currency")
-    if unit_cost is None and profile["historical_unit_cost"] is not None:
-        unit_cost = _decimal(profile["historical_unit_cost"])
-        currency = profile["historical_cost_currency"]
-        cost_basis = "historical verified purchase-order price; not a current quote"
-    estimated_cost = (unit_cost * quantity).quantize(Decimal("0.01")) if unit_cost is not None else None
+    quote = terms["quote"]
+    contract = terms["contract"]
+    if quote and quote["currency"]:
+        unit_cost = _decimal(quote["unit_price"])
+        currency = quote["currency"]
+        fixed_charges = _decimal(quote["additional_charges"]) or Decimal("0")
+        cost_basis = "verified_current_supplier_quote"
+    elif contract and contract.get("agreed_unit_price") is not None and contract.get("currency"):
+        unit_cost = _decimal(contract["agreed_unit_price"])
+        currency = contract["currency"]
+        fixed_charges = Decimal("0")
+        cost_basis = "verified_active_supplier_contract"
+    elif option.get("estimated_unit_cost") is not None and option.get("currency"):
+        unit_cost = _decimal(option["estimated_unit_cost"])
+        currency = option["currency"]
+        fixed_charges = Decimal("0")
+        cost_basis = "operator_supplied_scenario_estimate"
+    else:
+        unit_cost = None
+        currency = None
+        fixed_charges = Decimal("0")
+        cost_basis = None
+    estimated_cost = (unit_cost * quantity + fixed_charges).quantize(Decimal("0.01")) if unit_cost is not None else None
     service = min(Decimal("100"), quantity / gap * Decimal("100")) if gap > 0 and by_horizon else Decimal("0") if gap > 0 else None
     return {
         "id": f"operator-procurement:{option_index}:{material.pk}:{supplier.pk}",
@@ -415,16 +471,18 @@ def _simulate_procurement(scenario, option, material_by_id, projection_by_id, pr
         "supplier": {"id": str(supplier.pk), "code": supplier.code, "name": supplier.name,
                      "status": supplier.status, "risk_score": supplier.risk_score},
         "metrics": {"recovery_days": lead_days, "estimated_cost": str(estimated_cost) if estimated_cost is not None else None,
-                    "currency": currency, "cost_basis": "historical_verified_purchase_order_price" if cost_basis.startswith("historical") else "operator_supplied_estimate",
+                    "currency": currency, "cost_basis": cost_basis,
                     "service_level_percent": float(service) if service is not None else None,
                     "supplier_risk_score": supplier.risk_score},
         "result": {"assumed_quantity": str(quantity), "assumed_arrival_date": arrival_date.isoformat(),
                    "arrives_within_horizon": by_horizon, "network_available_quantity_added": str(quantity if by_horizon else Decimal("0")),
                    "projected_material_available": projection["simulated"].get("projected_available") or projection["simulated"].get("supply_only_available")},
-        "evidence": {**profile, "supplier_capacity_confirmed": False,
+        "evidence": {**profile, "current_operational_terms": terms,
                      "source_reference": option["source_reference"], "cost_basis": cost_basis},
-        "limitations": ["The scenario assumes the operator-entered quantity is available; current supplier capacity and willingness are not modeled.",
-                        "Historical supplier performance and prices are evidence, not a current offer or guaranteed lead time."],
+        "limitations": (["Current supplier capacity is unknown; the operator-entered quantity is a scenario assumption requiring supplier confirmation."] if capacity["status"] != "confirmed" else [])
+                        + (["No verified current quote or active contract price was available; cost is omitted unless an operator supplied a clearly labeled estimate."] if unit_cost is None or cost_basis == "operator_supplied_scenario_estimate" else [])
+                        + ["Historical supplier performance is evidence, not a guaranteed lead time or offer."]
+                        + (["Verified contract free-text terms require human review before procurement."] if terms["contract"].get("manual_review_required") else []),
     }
 
 
@@ -537,3 +595,97 @@ def _apply_available_delta(projection, quantity):
 
 def target_supplier_id(scenario):
     return scenario.get("entity_id") if scenario["scenario_type"] == "supplier_failure" else None
+
+
+def _current_warehouse_capacity(warehouse, material):
+    now = timezone.now()
+    return WarehouseCapacity.objects.filter(
+        warehouse=warehouse, material=material, verified_at__isnull=False,
+        verified_at__lte=now,
+    ).filter(Q(effective_at__isnull=True) | Q(effective_at__lte=now)).filter(
+        Q(expires_at__isnull=True) | Q(expires_at__gte=now)
+    ).order_by("-verified_at").first()
+
+
+def _verified_supplier_terms(supplier, material, quantity):
+    """Return current, verified commercial and capacity evidence without inference."""
+    now = timezone.now()
+    today = timezone.localdate()
+    qualification = SupplierMaterial.objects.filter(supplier=supplier, material=material).first()
+    qualification_status = "unknown"
+    minimum = maximum = None
+    lead_days = None
+    qualification_id = None
+    if qualification:
+        qualification_id = str(qualification.pk)
+        verified = bool(qualification.verified_at and qualification.verified_at <= now)
+        effective = not qualification.effective_from or qualification.effective_from <= today
+        unexpired = not qualification.effective_until or qualification.effective_until >= today
+        if verified and effective and unexpired and qualification.active and qualification.compatible:
+            qualification_status = "verified"
+            minimum = qualification.minimum_order_quantity
+            maximum = qualification.maximum_order_quantity
+            lead_days = qualification.lead_time_days
+        elif verified:
+            qualification_status = "ineligible"
+        else:
+            qualification_status = "unverified"
+
+    contract = SupplierContract.objects.filter(
+        supplier=supplier, active=True, verified_at__isnull=False, verified_at__lte=now,
+    ).filter(Q(material__isnull=True) | Q(material=material)).filter(
+        Q(valid_from__isnull=True) | Q(valid_from__lte=today)
+    ).filter(Q(valid_until__isnull=True) | Q(valid_until__gte=today)).order_by("-verified_at").first()
+    if contract:
+        minimum = max(minimum, contract.minimum_order_quantity) if minimum is not None and contract.minimum_order_quantity is not None else contract.minimum_order_quantity if minimum is None else minimum
+        maximum = min(maximum, contract.maximum_order_quantity) if maximum is not None and contract.maximum_order_quantity is not None else contract.maximum_order_quantity if maximum is None else maximum
+
+    quote = SupplierQuote.objects.filter(
+        supplier=supplier, material=material, verified_at__isnull=False,
+        verified_at__lte=now, quoted_at__lte=now,
+    ).filter(Q(valid_until__isnull=True) | Q(valid_until__gte=now)).order_by("-quoted_at").first()
+    if quote and quote.minimum_order_quantity is not None:
+        minimum = max(minimum, quote.minimum_order_quantity) if minimum is not None else quote.minimum_order_quantity
+
+    capacity_record = SupplierCapacity.objects.filter(
+        supplier=supplier, material=material, verified_at__isnull=False,
+        verified_at__lte=now, available_quantity__isnull=False,
+    ).filter(Q(effective_at__isnull=True) | Q(effective_at__lte=now)).filter(
+        Q(expires_at__isnull=True) | Q(expires_at__gte=now)
+    ).order_by("-verified_at").first()
+    capacity_status, net_capacity = "unknown", None
+    capacity = {"status": capacity_status, "net_quantity": None, "unit": material.unit,
+                "available_quantity": None, "reserved_quantity": None,
+                "verified_at": None, "source": None}
+    if capacity_record:
+        unit = capacity_record.unit or material.unit
+        if unit.casefold() != material.unit.casefold():
+            capacity["status"] = "unit_mismatch"
+            capacity["unit"] = unit
+        else:
+            net_capacity = capacity_record.available_quantity - capacity_record.reserved_quantity
+            capacity = {"status": "confirmed", "net_quantity": str(net_capacity), "unit": unit,
+                        "available_quantity": str(capacity_record.available_quantity),
+                        "reserved_quantity": str(capacity_record.reserved_quantity),
+                        "verified_at": capacity_record.verified_at,
+                        "source": capacity_record.source_name or None}
+
+    return {
+        "qualification": {"status": qualification_status, "id": qualification_id,
+                           "verified_at": qualification.verified_at if qualification else None},
+        "minimum_order_quantity": str(minimum) if minimum is not None else None,
+        "maximum_order_quantity": str(maximum) if maximum is not None else None,
+        "lead_time_days": lead_days,
+        "capacity": capacity,
+        "quote": ({"unit_price": str(quote.unit_price), "currency": quote.currency,
+                   "additional_charges": str(quote.additional_charges),
+                   "valid_until": quote.valid_until, "verified_at": quote.verified_at,
+                   "source": quote.source_name or None} if quote else None),
+        "contract": ({"reference": contract.contract_reference,
+                      "agreed_unit_price": str(contract.agreed_unit_price) if contract.agreed_unit_price is not None else None,
+                      "currency": contract.currency or None,
+                      "manual_review_required": bool(contract.delivery_conditions.strip() or contract.procurement_restrictions.strip()),
+                      "verified_at": contract.verified_at,
+                      "source": contract.source_name or None} if contract else {}),
+        "commercial_cost_status": "verified_current" if quote or (contract and contract.agreed_unit_price is not None and contract.currency) else "unknown",
+    }

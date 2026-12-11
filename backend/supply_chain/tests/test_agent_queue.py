@@ -30,14 +30,16 @@ class QueueResponsesProvider:
             evidence = [
                 reference
                 for report in context["specialist_reports"]
-                if report.get("status") == "succeeded"
-                for reference in report["result"]["input_references"]
+                if report.get("status") in {"succeeded", "revision_requested"}
+                for reference in (report.get("result") or {}).get("input_references", [])
             ]
         reference = evidence[0]
+        review = "You are the ARES evidence evaluator" in instructions
         result = {
             "findings": [{
-                "code": "queue_fixture", "title": "Evidence inspected",
-                "summary": "The queued workflow inspected ARES evidence.",
+                "code": "evidence_review_passed" if review else "queue_fixture",
+                "title": "Evidence reviewed" if review else "Evidence inspected",
+                "summary": "The coordinator claims are supported by cited evidence." if review else "The queued workflow inspected ARES evidence.",
                 "severity": "info", "evidence_references": [reference],
             }],
             "evidence_references": evidence,
@@ -172,6 +174,9 @@ class AgentQueueTests(TransactionTestCase):
         self.assertGreater(sequence_by_agent["procurement_intelligence"], sequence_by_agent["supplier_intelligence"])
         self.assertGreater(sequence_by_agent["procurement_intelligence"], sequence_by_agent["inventory_intelligence"])
         self.assertGreater(sequence_by_agent["coordinator"], sequence_by_agent["procurement_intelligence"])
+        evaluator = next(step for step in steps if step.agent_id == "evaluator")
+        self.assertGreater(evaluator.sequence, sequence_by_agent["coordinator"])
+        self.assertEqual(evaluator.kind, "evaluation")
 
     def test_running_cancellation_sets_a_cooperative_cancel_request(self):
         response = self.client.post(

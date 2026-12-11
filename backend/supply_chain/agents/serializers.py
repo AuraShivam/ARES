@@ -50,12 +50,14 @@ class AgentExecutionReadSerializer(serializers.ModelSerializer):
     steps = AgentExecutionStepReadSerializer(many=True, read_only=True)
     workflow_disruption_title = serializers.CharField(source="workflow_disruption.title", read_only=True, default=None)
     workflow_assessment_risk_score = serializers.IntegerField(source="workflow_assessment_snapshot.risk_score", read_only=True, default=None)
+    trigger_source_event_id = serializers.UUIDField(source="workflow_assessment_snapshot.source_event_id", read_only=True, default=None)
     handoff_plans = serializers.SerializerMethodField()
 
     class Meta:
         model = AgentExecution
         fields = (
             "id", "agent_id", "status", "prompt_version", "policy_version",
+            "trigger_type", "trigger_source_event_id",
             "input_references", "result", "provider", "model_name", "model_version",
             "attempt_count", "tool_call_count", "input_tokens", "steps",
             "output_tokens", "error_code", "error_message", "started_at",

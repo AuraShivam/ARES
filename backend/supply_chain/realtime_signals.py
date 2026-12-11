@@ -6,6 +6,7 @@ from django.apps import apps
 from django.db import transaction
 from django.db.models.signals import post_delete, post_save
 
+from .tenant_context import organization_dashboard_group
 
 logger = logging.getLogger("ares.realtime")
 GROUP_NAME = "ares.dashboard.events"
@@ -18,12 +19,12 @@ TWIN_TRACKED_MODELS = {
 }
 
 
-def _publish_change(resource, action, sequence=None, entity_id=""):
+def _publish_change(resource, action, sequence=None, entity_id="", organization_id=None):
     event_record = None
     try:
         if sequence is not None:
             model = apps.get_model("supply_chain", "DigitalTwinChangeEvent")
-            event_record = model.objects.filter(sequence=sequence).first()
+            event_record = model.all_objects.filter(sequence=sequence, organization_id=organization_id).first()
             if event_record is None or event_record.published_at is not None:
                 return
             event_record.delivery_attempts += 1
@@ -35,7 +36,7 @@ def _publish_change(resource, action, sequence=None, entity_id=""):
                 event_record.last_delivery_error = "channel_layer_unavailable"
                 event_record.save(update_fields=["last_delivery_error"])
             return
-        async_to_sync(channel_layer.group_send)(GROUP_NAME, {
+        async_to_sync(channel_layer.group_send)(organization_dashboard_group(organization_id), {
             "type": "dashboard.data_changed",
             "resource": resource,
             "action": action,
@@ -71,14 +72,16 @@ def _schedule_change(sender, instance, action):
     resource = sender._meta.model_name
     if resource in TWIN_TRACKED_MODELS:
         model = apps.get_model("supply_chain", "DigitalTwinChangeEvent")
-        event = model.objects.create(resource=resource, entity_id=str(instance.pk), action=action)
+        event = model.objects.create(resource=resource, entity_id=str(instance.pk), action=action,
+                                     organization_id=getattr(instance, "organization_id", None))
         transaction.on_commit(
-            lambda sequence=event.sequence, value=resource, change=action, entity_id=str(instance.pk):
-                _publish_change(value, change, sequence=sequence, entity_id=entity_id),
+            lambda sequence=event.sequence, value=resource, change=action, entity_id=str(instance.pk), org=event.organization_id:
+                _publish_change(value, change, sequence=sequence, entity_id=entity_id, organization_id=org),
             robust=True,
         )
     else:
-        transaction.on_commit(lambda: _publish_change(resource, action), robust=True)
+        organization_id = getattr(instance, "organization_id", None)
+        transaction.on_commit(lambda: _publish_change(resource, action, organization_id=organization_id), robust=True)
 
 
 def connect_model_signals():

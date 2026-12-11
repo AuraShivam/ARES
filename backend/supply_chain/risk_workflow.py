@@ -1,15 +1,18 @@
 """Persist explainable risk assessments and maintain deduplicated alert state."""
 
+import logging
 import os
 from datetime import timedelta
 
+from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.db.models import Count, OuterRef, Subquery
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 
 from .models import (
-    AuditEvent, Disruption, ResponseAction, ResponsePlan, ResponsePlanEffectivenessReview,
+    AuditEvent, Disruption, ExternalFeedEvent, ResponseAction, ResponsePlan, ResponsePlanEffectivenessReview,
     RiskAlert, RiskAssessmentSnapshot, RiskOutcome, Shipment, ShipmentRiskPredictionSnapshot,
 )
 from .notifications import queue_risk_alert_notification
@@ -17,6 +20,7 @@ from .risk import assess
 
 
 BAND_RANK = {"low": 0, "moderate": 1, "high": 2, "critical": 3}
+logger = logging.getLogger("ares.risk_workflow")
 
 
 def risk_configuration():
@@ -223,6 +227,65 @@ def _snapshot(disruption, result, trigger, source_event):
     )
 
 
+def _queue_gdacs_agent_workflow(disruption_id, assessment_id, source_event_id):
+    """Queue an advisory coordinator run only after an operator opts in."""
+    if not getattr(settings, "ARES_AGENT_GDACS_AUTO_WORKFLOW_ENABLED", False):
+        return
+    requester_id = getattr(settings, "ARES_AGENT_AUTOMATION_USER_ID", "")
+    try:
+        requester_id = int(requester_id)
+    except (TypeError, ValueError):
+        logger.warning("GDACS agent automation is enabled without a valid automation user id.", extra={
+            "source_event_id": str(source_event_id), "disruption_id": str(disruption_id),
+        })
+        return
+
+    from .agents.runtime import AgentExecutionFailure, enqueue_agent
+    from .models import OrganizationMembership
+    from .tenant_context import current_organization_id, default_organization_id
+
+    requester = get_user_model().objects.filter(pk=requester_id, is_active=True).first()
+    source_event = ExternalFeedEvent.objects.filter(pk=source_event_id, lifecycle="active").first()
+    assessment = RiskAssessmentSnapshot.objects.select_related("source_event").filter(
+        pk=assessment_id, disruption_id=disruption_id, source_event_id=source_event_id,
+    ).first()
+    disruption = Disruption.objects.filter(pk=disruption_id).first()
+    organization_id = current_organization_id() or default_organization_id()
+    requester_is_member = bool(requester and organization_id and OrganizationMembership.objects.filter(
+        organization_id=organization_id, user=requester, active=True, organization__active=True,
+    ).exists())
+    if requester is None or not requester_is_member or source_event is None or assessment is None or disruption is None:
+        logger.warning("GDACS agent automation could not resolve its actor or source records.", extra={
+            "source_event_id": str(source_event_id), "disruption_id": str(disruption_id),
+            "assessment_id": str(assessment_id),
+        })
+        return
+    question = (
+        "Prepare an evidence-grounded advisory analysis of the ARES disruption. Inspect exact disruption UUID "
+        f"{disruption_id} and exact risk-assessment snapshot UUID {assessment_id}. Review relevant supplier, "
+        "inventory, logistics, and procurement records through read-only ARES tools. State missing data and "
+        "uncertainty. Do not infer impact, capacity, prices, routes, or outcomes. All recommendations require human approval."
+    )
+    idempotency_key = f"gdacs-event:{source_event_id}:assessment:{assessment_id}"
+    try:
+        execution, created = enqueue_agent(
+            requester, "coordinator", question, idempotency_key,
+            workflow_disruption=disruption,
+            workflow_assessment_snapshot=assessment,
+            trigger_type="gdacs_event",
+        )
+    except AgentExecutionFailure as exc:
+        logger.info("GDACS agent workflow was not queued.", extra={
+            "source_event_id": str(source_event_id), "assessment_id": str(assessment_id),
+            "error_code": exc.code,
+        })
+        return
+    logger.info("GDACS agent workflow queued.", extra={
+        "source_event_id": str(source_event_id), "assessment_id": str(assessment_id),
+        "execution_id": str(execution.pk), "created": created,
+    })
+
+
 def _audit_alert(alert, action, before=None):
     AuditEvent.objects.create(
         entity_type="supply_chain.riskalert",
@@ -332,4 +395,8 @@ def assess_and_record(disruption, *, trigger="manual", source_event=None):
     result = assess(current)
     assessment = _snapshot(current, result, trigger, source_event)
     _maintain_alert(current, assessment, result, configuration, timezone.now())
+    if trigger == "source_event" and source_event and result["risk_score"] >= configuration["alert_score_threshold"]:
+        transaction.on_commit(lambda: _queue_gdacs_agent_workflow(
+            current.pk, assessment.pk, source_event.pk,
+        ))
     return result, assessment

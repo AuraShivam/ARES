@@ -16,6 +16,9 @@ AGENT_IDS = (
     "coordinator",
 )
 
+INTERNAL_AGENT_IDS = ("evaluator",)
+RESULT_AGENT_IDS = (*AGENT_IDS, *INTERNAL_AGENT_IDS)
+
 SPECIALIST_AGENT_IDS = (
     "risk_intelligence",
     "supplier_intelligence",
@@ -69,7 +72,7 @@ class AgentExecutionResultSerializer(serializers.Serializer):
     """Common structured output shared by specialist agents and the coordinator."""
 
     contract_version = serializers.CharField(max_length=20, default="1.0")
-    agent_id = serializers.ChoiceField(choices=AGENT_IDS)
+    agent_id = serializers.ChoiceField(choices=RESULT_AGENT_IDS)
     execution_id = serializers.UUIDField()
     status = serializers.ChoiceField(choices=EXECUTION_STATUSES)
     input_references = ReferenceSerializer(many=True, allow_empty=True)

@@ -1016,12 +1016,55 @@ button:disabled { cursor: not-allowed; opacity: .58; }
 .twin-simulation-history-more { justify-self: start; padding: 7px 9px; font-size: 8px; }
 .twin-empty-state { padding: 11px; border: 1px dashed #dce6e3; border-radius: 7px; color: #849294; text-align: center; font-size: 8px; }
 
+.resilience-page { display: grid; gap: 14px; }
+.resilience-score-hero { display: flex; align-items: center; justify-content: space-between; gap: 24px; padding: 22px; }
+.resilience-score-hero h2 { margin: 4px 0 7px; color: #203d40; font-size: 30px; }
+.resilience-score-hero p:not(.eyebrow) { max-width: 760px; margin: 0; color: #718285; font-size: 12px; line-height: 1.55; }
+.resilience-score-actions { display: grid; justify-items: end; gap: 8px; flex: 0 0 auto; }
+.resilience-score-actions small, .resilience-component > small { color: #829194; font-size: 9px; }
+.resilience-simulation-panel { display: grid; gap: 10px; }
+.resilience-simulation-panel .panel-heading { margin-bottom: 0; }
+.resilience-simulation-panel .panel-heading h2 { margin: 0; color: #3d5559; font-size: 13px; }
+.resilience-simulation-panel .panel-heading p:not(.eyebrow), .resilience-scenario-comparison > p { margin: 4px 0 0; color: #718285; font-size: 10px; line-height: 1.5; }
+.resilience-simulation-panel > label { color: #607579; font-size: 10px; font-weight: 700; }
+.resilience-simulation-panel > select { width: min(100%, 420px); min-height: 36px; padding: 7px 9px; border: 1px solid #dce6e3; border-radius: 7px; background: #fff; color: #40595d; font: inherit; font-size: 10px; }
+.resilience-scenario-comparison { display: grid; gap: 10px; padding-top: 9px; border-top: 1px solid #eef2f1; }
+.resilience-scenario-comparison > p:first-child { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.resilience-scenario-comparison > p strong { color: #3e585c; }
+.resilience-simulation-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
+.resilience-simulation-metrics article { display: grid; gap: 4px; padding: 11px; border: 1px solid #e7eeec; border-radius: 8px; background: #fbfdfc; }
+.resilience-simulation-metrics span, .resilience-simulation-metrics small { color: #829194; font-size: 9px; }
+.resilience-simulation-metrics strong { color: #087f78; font-size: 20px; }
+.resilience-simulation-material { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 7px 14px; padding: 8px 10px; border: 1px solid #e9efed; border-radius: 7px; color: #718285; font-size: 9px; }
+.resilience-simulation-material strong { color: #435b5f; }
+.resilience-component-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.resilience-component { display: grid; align-content: start; gap: 9px; }
+.resilience-component .panel-heading { align-items: flex-start; }
+.resilience-component .panel-heading h2 { margin: 0; color: #3c5357; font-size: 13px; }
+.resilience-component-score { color: #087f78; font-size: 28px; line-height: 1; }
+.resilience-indicators { display: grid; gap: 5px; margin: 0; padding-top: 7px; border-top: 1px solid #eef2f1; }
+.resilience-indicators > div { display: flex; justify-content: space-between; gap: 12px; color: #748487; font-size: 9px; text-transform: capitalize; }
+.resilience-indicators dt, .resilience-indicators dd { margin: 0; }
+.resilience-indicators dd { color: #435b5f; font-weight: 700; }
+.resilience-missing { margin: 0; color: #9a7240; font-size: 9px; line-height: 1.45; }
+.resilience-missing-panel ul, .resilience-limitations ul { display: grid; gap: 6px; margin: 8px 0 0; padding-left: 17px; color: #718285; font-size: 10px; line-height: 1.5; }
+.resilience-missing-panel h2, .resilience-limitations h2 { margin: 0; color: #3d5559; font-size: 13px; }
+.resilience-history-list { display: grid; gap: 6px; }
+.resilience-history-list > div { display: grid; grid-template-columns: 1fr 1fr auto auto; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid #e9efed; border-radius: 7px; color: #738386; font-size: 9px; }
+.resilience-history-list strong { color: #3e585c; font-size: 11px; }
+.resilience-history-list small { color: #829194; }
+
 @media (max-width: 1000px) {
   .twin-health-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .twin-two-column { grid-template-columns: 1fr; }
   .intelligence-capability-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (max-width: 640px) {
+  .resilience-score-hero { align-items: stretch; flex-direction: column; }
+  .resilience-score-actions { justify-items: start; }
+  .resilience-component-grid { grid-template-columns: 1fr; }
+  .resilience-simulation-metrics { grid-template-columns: 1fr; }
+  .resilience-history-list > div { grid-template-columns: 1fr auto; }
   .intelligence-agent-layout, .intelligence-evaluation-layout { grid-template-columns: 1fr; }
   .intelligence-capability-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .intelligence-evaluation-form { grid-template-columns: 1fr; }

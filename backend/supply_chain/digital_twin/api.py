@@ -20,6 +20,7 @@ from .graph import NODE_TYPES, build_graph, filter_graph, health_kpis
 from .impact import _valid_source_geometry, analyze_disruption_impact
 from .serializers import SimulationRequestSerializer
 from .simulation import execute_simulation
+from ..permissions import OrganizationRolePermission
 
 
 PAGE_SIZE_DEFAULT = 100
@@ -79,7 +80,7 @@ def _filtered_nodes(request, graph):
 
 
 @api_view(["GET"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, OrganizationRolePermission])
 def graph_snapshot(request):
     graph = build_graph()
     nodes = _filtered_nodes(request, graph)
@@ -101,7 +102,7 @@ def graph_snapshot(request):
 
 
 @api_view(["GET"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, OrganizationRolePermission])
 def graph_nodes(request):
     graph = build_graph()
     nodes = _filtered_nodes(request, graph)
@@ -110,7 +111,7 @@ def graph_nodes(request):
 
 
 @api_view(["GET"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, OrganizationRolePermission])
 def graph_edges(request):
     graph = build_graph()
     node_ids = {node["id"] for node in _filtered_nodes(request, graph)}
@@ -127,7 +128,7 @@ def graph_edges(request):
 
 
 @api_view(["GET"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, OrganizationRolePermission])
 def entity_detail(request, entity_type, entity_id):
     if entity_type not in ENTITY_MODELS:
         raise ValidationError({"entity_type": "Unsupported digital twin entity type."})
@@ -144,7 +145,7 @@ def entity_detail(request, entity_type, entity_id):
 
 
 @api_view(["GET"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, OrganizationRolePermission])
 def geo_data(request):
     graph = build_graph()
     features = []
@@ -216,13 +217,13 @@ def geo_data(request):
 
 
 @api_view(["GET"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, OrganizationRolePermission])
 def health_overview(request):
     return Response(health_kpis())
 
 
 @api_view(["GET"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, OrganizationRolePermission])
 def disruption_impact(request, disruption_id):
     try:
         return Response(analyze_disruption_impact(disruption_id))
@@ -233,7 +234,7 @@ def disruption_impact(request, disruption_id):
 
 
 @api_view(["GET"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, OrganizationRolePermission])
 def affected_dependencies(request, entity_type, entity_id):
     if entity_type not in ENTITY_MODELS:
         raise ValidationError({"entity_type": "Unsupported digital twin entity type."})
@@ -253,7 +254,7 @@ def affected_dependencies(request, entity_type, entity_id):
 
 
 @api_view(["GET"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, OrganizationRolePermission])
 def sync_status(request):
     latest = DigitalTwinChangeEvent.objects.order_by("-sequence").first()
     pending = DigitalTwinChangeEvent.objects.filter(published_at__isnull=True)
@@ -270,7 +271,7 @@ def sync_status(request):
 
 
 @api_view(["GET"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, OrganizationRolePermission])
 def changes_since(request):
     try:
         since = int(request.query_params.get("since", "0"))
@@ -297,7 +298,7 @@ def _simulation_queryset(request):
 
 
 @api_view(["GET", "POST"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, OrganizationRolePermission])
 def simulations(request):
     if request.method == "GET":
         rows = _simulation_queryset(request)

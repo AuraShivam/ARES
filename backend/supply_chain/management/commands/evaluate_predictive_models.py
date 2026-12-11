@@ -6,6 +6,7 @@ from django.core.management.base import BaseCommand, CommandError
 
 from supply_chain.predictive_evaluation import run_predictive_evaluation
 from supply_chain.serializers import PredictiveEvaluationRunSerializer
+from supply_chain.tenant_context import active_organization_ids, organization_scope
 
 
 class Command(BaseCommand):
@@ -31,10 +32,13 @@ class Command(BaseCommand):
 
         models = ("shipment_delay", "material_demand") if options["model"] == "all" else (options["model"],)
         results = []
-        for model_type in models:
-            try:
-                run = run_predictive_evaluation(model_type, as_of_date=as_of_date)
-            except ValueError as exc:
-                raise CommandError(str(exc)) from exc
-            results.append(PredictiveEvaluationRunSerializer(run).data)
+        for organization_id in active_organization_ids():
+            with organization_scope(organization_id):
+                for model_type in models:
+                    try:
+                        run = run_predictive_evaluation(model_type, as_of_date=as_of_date)
+                    except ValueError as exc:
+                        raise CommandError(f"Organization {organization_id}: {exc}") from exc
+                    results.append({"organization_id": str(organization_id),
+                                    "evaluation": PredictiveEvaluationRunSerializer(run).data})
         self.stdout.write(json.dumps(results, cls=DjangoJSONEncoder, indent=2))

@@ -5,7 +5,7 @@ from datetime import timedelta
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Count
+from django.db.models import Count, Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import status
@@ -21,6 +21,7 @@ from ..models import (
     RiskAssessmentSnapshot,
 )
 from ..serializers import ResponsePlanSerializer
+from ..permissions import OrganizationRolePermission
 from .contracts import SPECIALIST_AGENT_IDS
 from .providers import provider_readiness
 from .runtime import (
@@ -44,14 +45,14 @@ class AgentExecutionThrottle(UserRateThrottle):
 
 
 @api_view(["GET"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, OrganizationRolePermission])
 def data_readiness(request):
     """Report current operational-data coverage for planned AI capabilities."""
     return Response(build_agent_data_readiness())
 
 
 @api_view(["GET"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, OrganizationRolePermission])
 def agent_status(request):
     configuration = provider_readiness()
     now = timezone.now()
@@ -86,23 +87,32 @@ def agent_status(request):
             "max_execution_retries": settings.ARES_AGENT_MAX_EXECUTION_RETRIES,
         },
         "multi_agent_orchestration": "parallel_specialists_then_dependent_procurement_then_coordinator",
+        "gdacs_event_automation": {
+            "enabled": settings.ARES_AGENT_GDACS_AUTO_WORKFLOW_ENABLED,
+            "automation_actor_configured": bool(settings.ARES_AGENT_AUTOMATION_USER_ID),
+            "requires_high_risk_assessment": True,
+            "creates_or_executes_operational_actions": False,
+        },
         "governance": governance_metadata(),
         "provider_reachability_checked": False,
     })
 
 
 @api_view(["GET"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, OrganizationRolePermission])
 def agent_tools(request):
     return Response({"tools": list_tools()})
 
 
 @api_view(["GET", "POST"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, OrganizationRolePermission])
 @throttle_classes([AgentExecutionThrottle])
 def agent_executions(request):
     if request.method == "GET":
-        executions = AgentExecution.objects.filter(requested_by=request.user).select_related(
+        visible = Q(requested_by=request.user)
+        if request.user.is_staff:
+            visible |= Q(trigger_type="gdacs_event")
+        executions = AgentExecution.objects.filter(visible).select_related(
             "workflow_disruption", "workflow_assessment_snapshot",
         ).prefetch_related("steps", "response_plans").order_by("-created_at")[:50]
         return Response({"executions": AgentExecutionReadSerializer(executions, many=True).data})
@@ -137,7 +147,7 @@ def agent_executions(request):
 
 
 @api_view(["POST"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, OrganizationRolePermission])
 @throttle_classes([AgentExecutionThrottle])
 def agent_execution_queue(request):
     serializer = AgentExecutionRequestSerializer(data=request.data)
@@ -163,20 +173,29 @@ def agent_execution_queue(request):
 
 
 @api_view(["POST"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, OrganizationRolePermission])
 @throttle_classes([AgentExecutionThrottle])
 def cancel_agent_execution_api(request, execution_id):
-    execution = get_object_or_404(AgentExecution, pk=execution_id, requested_by=request.user)
-    execution = cancel_agent_execution(execution, request.user)
+    visible = Q(requested_by=request.user)
+    if request.user.is_staff:
+        visible |= Q(trigger_type="gdacs_event")
+    execution = get_object_or_404(AgentExecution, visible, pk=execution_id)
+    try:
+        execution = cancel_agent_execution(execution, request.user)
+    except AgentExecutionFailure as exc:
+        return Response({"error": {"code": exc.code, "message": exc.message}}, status=exc.http_status)
     return Response(AgentExecutionReadSerializer(execution).data, status=status.HTTP_202_ACCEPTED if execution.status == "running" else status.HTTP_200_OK)
 
 
 @api_view(["GET"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, OrganizationRolePermission])
 def agent_execution_detail(request, execution_id):
+    visible = Q(requested_by=request.user)
+    if request.user.is_staff:
+        visible |= Q(trigger_type="gdacs_event")
     execution = get_object_or_404(AgentExecution.objects.select_related(
         "workflow_disruption", "workflow_assessment_snapshot",
-    ).prefetch_related("steps", "response_plans"), pk=execution_id, requested_by=request.user)
+    ).prefetch_related("steps", "response_plans"), visible, pk=execution_id)
     return Response(AgentExecutionReadSerializer(execution).data)
 
 
@@ -193,12 +212,15 @@ def _disruption_workflow_question(disruption_id, assessment_id):
 
 
 @api_view(["GET", "POST"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, OrganizationRolePermission])
 @throttle_classes([AgentExecutionThrottle])
 def disruption_workflows(request):
     if request.method == "GET":
+        visible = Q(requested_by=request.user)
+        if request.user.is_staff:
+            visible |= Q(trigger_type="gdacs_event")
         executions = AgentExecution.objects.filter(
-            requested_by=request.user, workflow_disruption__isnull=False,
+            visible, workflow_disruption__isnull=False,
         ).select_related("workflow_disruption", "workflow_assessment_snapshot").prefetch_related(
             "steps", "response_plans",
         ).order_by("-created_at")[:50]
@@ -262,7 +284,7 @@ def disruption_workflows(request):
 
 
 @api_view(["POST"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, OrganizationRolePermission])
 @throttle_classes([AgentExecutionThrottle])
 def disruption_workflow_queue(request):
     serializer = DisruptionWorkflowRequestSerializer(data=request.data)
@@ -297,17 +319,20 @@ def disruption_workflow_queue(request):
 
 
 @api_view(["POST"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, OrganizationRolePermission])
 @throttle_classes([AgentExecutionThrottle])
 @transaction.atomic
 def disruption_workflow_handoff(request, execution_id):
     serializer = DisruptionWorkflowHandoffSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
+    visible = Q(requested_by=request.user)
+    if request.user.is_staff:
+        visible |= Q(trigger_type="gdacs_event")
     execution = get_object_or_404(
         AgentExecution.objects.select_for_update().select_related(
             "workflow_disruption", "workflow_assessment_snapshot",
         ),
-        pk=execution_id, requested_by=request.user, agent_id="coordinator",
+        visible, pk=execution_id, agent_id="coordinator",
         workflow_disruption__isnull=False,
     )
     if execution.status != "succeeded":

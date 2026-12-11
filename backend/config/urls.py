@@ -13,6 +13,9 @@ from supply_chain.agents.api import (
 from supply_chain.digital_twin import api as digital_twin_api
 from supply_chain.predictive_evaluation_api import predictive_evaluation_detail, predictive_evaluations
 from supply_chain.outcome_tracking import shipment_prediction_snapshots
+from supply_chain.impact_outcome_views import disruption_impact_outcomes
+from supply_chain.resilience_views import resilience_score
+from supply_chain.organization_views import organizations, organization_memberships
 from supply_chain.views import (
     AuditEventViewSet, DisruptionViewSet, InventoryMovementViewSet, InventoryViewSet,
     MaterialViewSet, NotificationDeliveryViewSet, PurchaseOrderLineViewSet, PurchaseOrderViewSet,
@@ -96,6 +99,10 @@ urlpatterns = [
     path("api/risk/assess/", risk_assess, name="risk-assess"),
     path("api/risk/policy/", risk_policy, name="risk-policy"),
     path("api/risk/outcomes/", risk_outcome_upsert, name="risk-outcome-upsert"),
+    path("api/digital-twin/impact-outcomes/", disruption_impact_outcomes, name="disruption-impact-outcomes"),
+    path("api/resilience/score/", resilience_score, name="resilience-score"),
+    path("api/organizations/", organizations, name="organizations"),
+    path("api/organizations/memberships/", organization_memberships, name="organization-memberships"),
     path("api/risk/calibration/", risk_calibration, name="risk-calibration"),
     path("api/risk/predictive/", predictive_risk, name="risk-predictive"),
     path("api/risk/predictive/snapshots/", shipment_prediction_snapshots, name="shipment-prediction-snapshots"),

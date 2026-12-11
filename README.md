@@ -20,6 +20,9 @@ ARES is a standalone project. It does not require SAP or a direct connection to 
 - **Ingests external hazard alerts:** a scheduled GDACS connector imports recent global disaster alerts and reports feed freshness. GDACS reports hazards; it does not confirm that an ARES supplier, route, or facility is affected.
 - **Tracks changes and refreshes the dashboard:** direct API changes are audited. Authenticated WebSocket events tell the browser to refresh its data; 30-second polling is the fallback.
 - **Runs optional AI-assisted analysis:** the AI Control Center shows measured data readiness and queues authenticated, bounded specialist workflows through role-limited read-only tools. PostgreSQL persists execution status, retry state, history, and specialist steps; independent specialists run in parallel, while procurement waits for supplier and inventory results. Operators can cancel queued jobs or request safe cancellation of running work. A human can hand a completed recommendation into an audited response-plan draft. The provider is disabled by default; explicit configuration is required before questions and selected records can be sent externally.
+- **Measures resilience transparently:** a versioned organization score reports supplier diversification, inventory buffer, verified logistics performance, geographic exposure, recovery readiness, evidence coverage, and missing inputs. Saved what-if runs can be compared with the operational score using a separate inventory-buffer view; ARES does not invent an overall simulated score when not all dimensions are recalculated.
+- **Supports organization workspaces:** authenticated users can switch among active organizations; backend querysets, background processing, and WebSocket groups are organization-scoped. Existing records are assigned to the default organization by a data-preserving migration.
+- **Provides isolated synthetic history for demos:** `seed_demo_history` adds a clearly marked synthetic organization with dated movement and shipment examples. It is opt-in and separate from the regular demo seed; synthetic outcomes are not real-world training or evaluation evidence.
 
 ## How it works
 
@@ -33,7 +36,7 @@ User → React dashboard → authenticated Django REST API → PostgreSQL
 
 The browser loads current records through the API. The backend validates requests, applies workflow rules, and stores records in PostgreSQL. Inventory receipts, issues, and adjustments update the on-hand balance and record the movement in one transaction. Historical movement CSV imports preserve the event date without changing today's balance. They can therefore provide input to demand forecasting without corrupting the current inventory total.
 
-Risk rules and both ML models provide **advisory** results. Shipment predictions require approver-verified delivery outcomes. Demand predictions assume the imported issue history is complete and representative. Model confidence is a data-coverage indicator, not a calibrated guarantee. The demo seed does not fabricate shipment labels or movement history, so predictive results may remain unavailable until real, verified records are added.
+Risk rules and both ML models provide **advisory** results. Shipment predictions require approver-verified delivery outcomes. Demand predictions assume the imported issue history is complete and representative. Model confidence is a data-coverage indicator, not a calibrated guarantee. The regular demo seed does not fabricate shipment labels or movement history; the separately gated synthetic-history command creates illustrative examples for demos only and does not establish real-world model quality.
 
 ## Dashboard sections
 
@@ -43,6 +46,7 @@ Risk rules and both ML models provide **advisory** results. Shipment predictions
 | World map | Recorded endpoints, optional supplied shipment routes, and current GDACS event points/polygons with source metadata |
 | Supply chain digital twin | Live dependency graph, geographic locations/hazards, impact reasons, health KPIs, isolated simulations, and saved scenario history |
 | AI control center | Data readiness, bounded evidence-backed agent runs, execution history, and chronological shipment/demand model evaluations |
+| Resilience score | Versioned operational score, component evidence and coverage, missing inputs, and saved-simulation inventory-buffer comparisons |
 | Risk intelligence | Explainable disruption assessments and alerts, shipment predictions, human-reviewed AI response briefings, captured outcomes, calibration summaries, and reviewed response-plan effectiveness |
 | Disruptions and response plans | Record disruption events, assign mitigation work, submit plans for approval, and track actions |
 | Shipments and purchase orders | Review delivery commitments, supplier links, purchase-order lines, and shipment status |
@@ -96,6 +100,8 @@ For the rationale behind these boundaries, what belongs in each area, and how to
 - [Shipment and disruption risk intelligence](docs/product/risk-intelligence.md)
 - [Supplier and logistics intelligence](docs/product/supplier-logistics-intelligence.md)
 - [Demand forecasting and inventory planning](docs/product/demand-forecasting.md)
+- [Operational resilience score](docs/product/resilience-score.md)
+- [Isolated synthetic demonstration data](docs/engineering/synthetic-demo-data.md)
 - [CSV imports and external data](docs/product/data-imports.md)
 - [Response plans and approvals](docs/product/response-plans.md)
 - [Security and quality](docs/engineering/security-quality.md)

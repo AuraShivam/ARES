@@ -3,6 +3,7 @@ import time
 from django.core.management.base import BaseCommand, CommandError
 
 from supply_chain.gdacs_feed import FeedConfigurationError, feed_configuration, sync_gdacs_alerts
+from supply_chain.tenant_context import active_organization_ids, organization_scope
 
 
 class Command(BaseCommand):
@@ -24,7 +25,10 @@ class Command(BaseCommand):
         while True:
             started = time.monotonic()
             try:
-                result = sync_gdacs_alerts()
+                results = []
+                for organization_id in active_organization_ids():
+                    with organization_scope(organization_id):
+                        results.append({"organization_id": str(organization_id), **sync_gdacs_alerts()})
             except FeedConfigurationError as exc:
                 raise CommandError(str(exc)) from exc
             except Exception as exc:
@@ -32,7 +36,7 @@ class Command(BaseCommand):
                 if not options["watch"]:
                     raise CommandError("GDACS feed sync failed; see the source status endpoint for the recorded error.") from exc
             else:
-                self.stdout.write(self.style.SUCCESS(str(result)))
+                self.stdout.write(self.style.SUCCESS(str(results)))
 
             if not options["watch"]:
                 return

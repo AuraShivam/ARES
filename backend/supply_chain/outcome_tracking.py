@@ -16,6 +16,7 @@ from rest_framework.throttling import UserRateThrottle
 
 from .models import AuditEvent, Shipment, ShipmentRiskPredictionSnapshot
 from .permissions import IsSupplyChainApprover
+from .permissions import OrganizationRolePermission
 from .predictive_risk import predictive_risk_report
 from .serializers import ShipmentRiskPredictionSnapshotSerializer
 
@@ -34,7 +35,7 @@ class ShipmentPredictionCaptureThrottle(UserRateThrottle):
 
 
 @api_view(["GET", "POST"])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, OrganizationRolePermission])
 @throttle_classes([ShipmentPredictionCaptureThrottle])
 def shipment_prediction_snapshots(request):
     if request.method == "GET":

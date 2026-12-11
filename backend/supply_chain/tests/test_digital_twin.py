@@ -12,7 +12,7 @@ from supply_chain.digital_twin.impact import analyze_disruption_impact
 from supply_chain.digital_twin.simulation import execute_simulation
 from supply_chain.models import (
     DigitalTwinChangeEvent, DigitalTwinSimulation, Disruption, ExternalFeed, ExternalFeedEvent, Inventory, InventoryMovement,
-    Material, PurchaseOrder, Shipment, Supplier, Warehouse,
+    Material, PurchaseOrder, PurchaseOrderLine, Shipment, ShipmentLine, Supplier, Warehouse,
 )
 
 
@@ -172,6 +172,49 @@ class DigitalTwinApiAndSimulationTests(APITestCase):
         self.assertEqual((inventory.quantity, order.status, shipment.status), before)
         self.assertTrue(DigitalTwinSimulation.objects.filter(pk=response.data["id"], requested_by=self.user).exists())
         self.assertEqual(self.client.get(f"/api/digital-twin/simulations/{response.data['id']}/").status_code, status.HTTP_200_OK)
+
+    def test_shipment_delay_uses_only_the_selected_shipment_line_allocation(self):
+        supplier = Supplier.objects.create(name="Split source", code="SPLIT")
+        material = Material.objects.create(sku="M-SPLIT", name="Split bearing")
+        order = PurchaseOrder.objects.create(number="PO-SPLIT", supplier=supplier, material=material,
+            quantity=Decimal("40"), status="in_transit")
+        line = PurchaseOrderLine.objects.create(purchase_order=order, line_number=1, material=material,
+            quantity=Decimal("40"))
+        eta = timezone.localdate() + timedelta(days=2)
+        delayed = Shipment.objects.create(reference="SH-SPLIT-A", purchase_order=order,
+            origin="Supplier", destination="Plant", eta=eta, status="in_transit")
+        other = Shipment.objects.create(reference="SH-SPLIT-B", purchase_order=order,
+            origin="Supplier", destination="Plant", eta=eta, status="in_transit")
+        ShipmentLine.objects.create(shipment=delayed, purchase_order_line=line, quantity=Decimal("10"))
+        ShipmentLine.objects.create(shipment=other, purchase_order_line=line, quantity=Decimal("30"))
+
+        result = execute_simulation({"scenario_type": "shipment_delay", "entity_id": str(delayed.pk),
+            "horizon_days": 5, "delay_days": 7})
+
+        projection = result["material_projection"][0]
+        self.assertEqual(projection["baseline"]["supply_only_available"], "40.00")
+        self.assertEqual(projection["simulated"]["supply_only_available"], "30.00")
+        self.assertEqual(len(result["delayed_purchase_orders"]), 1)
+        self.assertFalse(result["production_records_changed"])
+
+    def test_unallocated_split_shipments_report_unknown_instead_of_full_po_delay(self):
+        supplier = Supplier.objects.create(name="Unallocated source", code="UNALLOC")
+        material = Material.objects.create(sku="M-UNALLOC", name="Unallocated component")
+        order = PurchaseOrder.objects.create(number="PO-UNALLOC", supplier=supplier, material=material,
+            quantity=Decimal("40"), status="in_transit", expected_date=timezone.localdate() + timedelta(days=2))
+        delayed = Shipment.objects.create(reference="SH-UNALLOC-A", purchase_order=order,
+            origin="Supplier", destination="Plant", eta=order.expected_date, status="in_transit")
+        Shipment.objects.create(reference="SH-UNALLOC-B", purchase_order=order,
+            origin="Supplier", destination="Plant", eta=order.expected_date, status="in_transit")
+
+        result = execute_simulation({"scenario_type": "shipment_delay", "entity_id": str(delayed.pk),
+            "horizon_days": 5, "delay_days": 7})
+
+        projection = result["material_projection"][0]
+        self.assertEqual(result["status"], "insufficient_data")
+        self.assertIsNone(projection["baseline"]["supply_only_available"])
+        self.assertIsNone(projection["simulated"]["supply_only_available"])
+        self.assertTrue(any("cannot be isolated" in note for note in result["assumptions_and_data_gaps"]))
 
     def test_warehouse_failure_resolves_exact_code_destination(self):
         supplier = Supplier.objects.create(name="Parts source", code="PARTS")

@@ -42,16 +42,22 @@ class FakeCoordinatedResponsesProvider:
         context = json.loads(input_items[0]["content"][0]["text"])
         references = []
         for report in context["specialist_reports"]:
-            references.extend(report["result"]["input_references"])
+            references.extend((report.get("result") or {}).get("input_references", []))
         unique_references = list({json.dumps(item, sort_keys=True): item for item in references}.values())
+        if "You are the ARES evidence evaluator" in instructions:
+            return self._message(self._result(
+                "The coordinator claims are supported by the cited specialist evidence.",
+                unique_references,
+                code="evidence_review_passed",
+            ), 5, 3)
         return self._message(self._result("Coordinator combined the specialist evidence.", unique_references), 15, 10)
 
     @staticmethod
-    def _result(summary, references):
+    def _result(summary, references, code="coordination_fixture"):
         cited = references[:1]
         return {
             "findings": [{
-                "code": "coordination_fixture",
+                "code": code,
                 "title": "Evidence inspected",
                 "summary": summary,
                 "severity": "info",
@@ -117,19 +123,71 @@ class AgentOrchestrationApiTests(TestCase):
         execution_data = response.data["execution"]
         self.assertEqual(execution_data["status"], "succeeded")
         self.assertEqual(execution_data["tool_call_count"], 2)
-        self.assertEqual(execution_data["attempt_count"], 5)
+        self.assertEqual(execution_data["attempt_count"], 6)
         self.assertEqual([step["agent_id"] for step in execution_data["steps"]], [
-            "inventory_intelligence", "supplier_intelligence", "coordinator",
+            "inventory_intelligence", "supplier_intelligence", "coordinator", "evaluator",
         ])
         self.assertEqual([step["kind"] for step in execution_data["steps"]], [
-            "specialist", "specialist", "coordination",
+            "specialist", "specialist", "coordination", "evaluation",
         ])
         self.assertTrue(all(step["status"] == "succeeded" for step in execution_data["steps"]))
         self.assertEqual(execution_data["result"]["findings"][0]["summary"], "Coordinator combined the specialist evidence.")
         self.assertGreaterEqual(len(execution_data["input_references"]), 1)
         self.assertEqual(fake.calls[-1]["tool_names"], set())
-        self.assertIn("supply-chain analysis coordinator", fake.calls[-1]["instructions"])
-        self.assertEqual(AgentExecutionStep.objects.filter(execution__requested_by=self.user).count(), 3)
+
+    @override_settings(
+        ARES_AGENT_PROVIDER="openai_responses",
+        ARES_AGENT_MODEL="test-model",
+        ARES_AGENT_API_KEY="private-test-key",
+        ARES_AGENT_API_BASE_URL="https://provider.example.test/v1",
+        ARES_AGENT_EXTERNAL_PROCESSING_ENABLED=True,
+        ARES_AGENT_TIMEOUT_SECONDS=30,
+        ARES_AGENT_MAX_TOOL_CALLS=4,
+        ARES_AGENT_MAX_OUTPUT_TOKENS=1200,
+        ARES_AGENT_MAX_COORDINATOR_SPECIALISTS=5,
+        ARES_AGENT_MAX_COORDINATOR_TOOL_CALLS=12,
+    )
+    def test_evaluator_can_request_one_bounded_coordinator_revision(self):
+        fake = FakeCoordinatedResponsesProvider()
+        original_create = fake.create_response
+        review_count = 0
+
+        def request_one_revision(input_items, tool_definitions, output_schema, timeout_seconds, *, instructions):
+            nonlocal review_count
+            if "You are the ARES evidence evaluator" in instructions:
+                review_count += 1
+                if review_count == 1:
+                    context = json.loads(input_items[0]["content"][0]["text"])
+                    references = [
+                        reference
+                        for report in context["specialist_reports"]
+                        for reference in (report.get("result") or {}).get("input_references", [])
+                    ]
+                    return fake._message(fake._result(
+                        "State that the data quality remains uncertain and cite the available records.",
+                        references,
+                        code="evidence_review_revision",
+                    ), 4, 2)
+            return original_create(input_items, tool_definitions, output_schema, timeout_seconds, instructions=instructions)
+
+        fake.create_response = request_one_revision
+        with patch("supply_chain.agents.runtime.get_provider", return_value=fake):
+            response = self.client.post(
+                "/api/ai/executions/",
+                {"agent_id": "coordinator", "question": "Review current supplier evidence.",
+                 "specialists": ["supplier_intelligence"]},
+                format="json", HTTP_IDEMPOTENCY_KEY="coordinator-review-001",
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        steps = response.data["execution"]["steps"]
+        self.assertEqual([step["kind"] for step in steps], [
+            "specialist", "coordination", "evaluation", "coordination", "evaluation",
+        ])
+        self.assertEqual(review_count, 2)
+        self.assertEqual(response.data["execution"]["status"], "succeeded")
+        self.assertIn("supply-chain analysis coordinator", fake.calls[-2]["instructions"])
+        self.assertEqual(AgentExecutionStep.objects.filter(execution__requested_by=self.user).count(), 5)
 
     @override_settings(ARES_AGENT_MAX_COORDINATOR_SPECIALISTS=2)
     def test_coordinator_defaults_to_all_roles_only_when_the_configured_limit_allows(self):

@@ -5,6 +5,7 @@ from django.conf import settings
 from django.core.management.base import BaseCommand
 
 from supply_chain.notifications import dispatch_notifications
+from supply_chain.tenant_context import active_organization_ids, organization_scope
 
 
 logger = logging.getLogger("ares.notifications")
@@ -28,7 +29,10 @@ class Command(BaseCommand):
         while True:
             started = time.monotonic()
             try:
-                result = dispatch_notifications(limit=limit)
+                result = []
+                for organization_id in active_organization_ids():
+                    with organization_scope(organization_id):
+                        result.append({"organization_id": str(organization_id), **dispatch_notifications(limit=limit)})
             except Exception as exc:
                 logger.error("Notification worker iteration failed", extra={"error_type": type(exc).__name__})
                 self.stderr.write(f"Notification worker iteration failed ({type(exc).__name__}).")

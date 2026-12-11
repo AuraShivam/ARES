@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { NAV_GROUPS, SECTIONS, TABLE_COLUMNS } from '../config/navigation.js'
-import { clearAccessToken, eventsWebSocketUrl, getAccessToken, request, setAccessToken, setUnauthorizedHandler } from '../lib/api.js'
+import { clearAccessToken, eventsWebSocketUrl, getAccessToken, request, setAccessToken, setActiveOrganizationId, setUnauthorizedHandler } from '../lib/api.js'
 import { formatRelativeTime, rowsFrom } from '../lib/format.js'
 import { startVisibleDashboardPolling } from '../lib/dashboard-polling.js'
 import { OverviewPage, LoadingState } from '../features/overview/OverviewPage.jsx'
@@ -12,6 +12,7 @@ import LoginScreen from '../features/auth/LoginScreen.jsx'
 import ExternalFeedStatus from '../features/imports/ExternalFeedStatus.jsx'
 import RiskIntelligencePage from '../features/risk/RiskIntelligencePage.jsx'
 import DemandPlanningPage from '../features/inventory/DemandPlanningPage.jsx'
+import ResilienceScorePage from '../features/resilience/ResilienceScorePage.jsx'
 const IntelligenceCenterPage = lazy(() => import('../features/intelligence/IntelligenceCenterPage.jsx'))
 const DigitalTwinPage = lazy(() => import('../features/digital-twin/DigitalTwinPage.jsx'))
 
@@ -30,6 +31,7 @@ function App() {
   const [feedStatus, setFeedStatus] = useState(null)
   const [riskData, setRiskData] = useState({ assessments: [], alerts: [], disruptions: [], outcomes: [], plans: [], policy: null, calibration: null, predictive: null, shipments: [] })
   const [demandData, setDemandData] = useState(null)
+  const [resilienceData, setResilienceData] = useState(null)
   const demandFiltersRef = useRef({})
   const demandRequestSequence = useRef(0)
   const [mapData, setMapData] = useState(null)
@@ -54,6 +56,7 @@ function App() {
   useEffect(() => {
     setUnauthorizedHandler(() => {
       setAuth(null)
+      setActiveOrganizationId('')
       setAuthError('Your ARES session expired. Sign in again.')
       setOverview(null)
       setApiHealth(null)
@@ -61,6 +64,7 @@ function App() {
       setHomeData({ disruptions: [], shipments: [], inventory: [], riskAlerts: [] })
       setRiskData({ assessments: [], alerts: [], disruptions: [], outcomes: [], plans: [], policy: null, calibration: null, predictive: null, shipments: [] })
       setDemandData(null)
+      setResilienceData(null)
       setMapData(null)
       setDigitalTwinData(null)
       setLastUpdated(null)
@@ -76,7 +80,15 @@ function App() {
     }
     setAccessToken(savedToken)
     request('/auth/me/')
-      .then(setAuth)
+      .then((session) => {
+        let savedOrganization = ''
+        try { savedOrganization = window.sessionStorage.getItem('ares-organization-id') || '' } catch { savedOrganization = '' }
+        const selected = session.organizations?.find((item) => item.id === savedOrganization)
+          || session.organizations?.find((item) => item.id === session.default_organization_id)
+          || session.organizations?.[0]
+        setActiveOrganizationId(selected?.id || '')
+        setAuth({ ...session, active_organization_id: selected?.id || '' })
+      })
       .catch(() => {
         clearAccessToken()
         try { window.sessionStorage.removeItem('ares-api-token') } catch { /* Storage may be unavailable in embedded contexts. */ }
@@ -175,8 +187,9 @@ function App() {
           request('/digital-twin/health/', { signal }),
         ])
         let storedCursor = null
+        const cursorKey = `ares-digital-twin-sequence:${auth?.active_organization_id || 'default'}`
         try {
-          const value = window.sessionStorage.getItem('ares-digital-twin-sequence')
+          const value = window.sessionStorage.getItem(cursorKey)
           if (value !== null) storedCursor = Number(value)
         } catch { storedCursor = null }
         let cursor = storedCursor === null ? sync.latest_sequence : storedCursor
@@ -190,11 +203,15 @@ function App() {
           if (!result.has_more) break
         }
         cursor = next
-        try { window.sessionStorage.setItem('ares-digital-twin-sequence', String(cursor)) } catch { /* Storage may be unavailable in embedded contexts. */ }
+        try { window.sessionStorage.setItem(cursorKey, String(cursor)) } catch { /* Storage may be unavailable in embedded contexts. */ }
         setDigitalTwinData({ graph, geo, health, sync, recoveredChanges: recoveredChanges.slice(-50) })
         setRecords([])
         setFeedStatus(null)
       } else if (section === 'intelligence-center') {
+        setRecords([])
+        setFeedStatus(null)
+      } else if (section === 'resilience-score') {
+        setResilienceData(await request('/resilience/score/', { signal }))
         setRecords([])
         setFeedStatus(null)
       } else {
@@ -219,7 +236,7 @@ function App() {
     } finally {
       if (!signal?.aborted) setLoading(false)
     }
-  }, [section, auth?.is_approver, loadDemandForecast])
+  }, [section, auth?.is_approver, auth?.active_organization_id, loadDemandForecast])
 
   useEffect(() => {
     if (!auth || authInitializing) return undefined
@@ -271,7 +288,7 @@ function App() {
           currentSocket.close(4401, 'Authentication required')
           return
         }
-        currentSocket.send(JSON.stringify({ type: 'authenticate', token }))
+        currentSocket.send(JSON.stringify({ type: 'authenticate', token, organization_id: auth?.active_organization_id }))
       })
       currentSocket.addEventListener('message', (message) => {
         let event
@@ -386,6 +403,22 @@ function App() {
     }
   }
 
+  async function recordResilienceScore() {
+    setBusyId('resilience-score')
+    setError('')
+    try {
+      const report = await request('/resilience/score/', { method: 'POST', body: JSON.stringify({}) })
+      setResilienceData(report)
+      setNotice('Versioned resilience score snapshot recorded.')
+      return report
+    } catch (requestError) {
+      setError(requestError.message)
+      throw requestError
+    } finally {
+      setBusyId('')
+    }
+  }
+
   async function verifyShipmentDelivery(shipmentId, payload) {
     setBusyId(shipmentId)
     setError('')
@@ -493,7 +526,11 @@ function App() {
       const session = await request('/auth/login/', { method: 'POST', body: JSON.stringify(credentials) })
       setAccessToken(session.token)
       try { window.sessionStorage.setItem('ares-api-token', session.token) } catch { /* The in-memory token still works for this page session. */ }
-      setAuth(session.user)
+      const selected = session.user.organizations?.find((item) => item.id === session.user.default_organization_id)
+        || session.user.organizations?.[0]
+      setActiveOrganizationId(selected?.id || '')
+      try { window.sessionStorage.setItem('ares-organization-id', selected?.id || '') } catch { /* Storage may be unavailable in embedded contexts. */ }
+      setAuth({ ...session.user, active_organization_id: selected?.id || '' })
     } catch (requestError) {
       setAuthError(requestError.message)
     } finally {
@@ -504,7 +541,9 @@ function App() {
   async function signOut() {
     try { await request('/auth/logout/', { method: 'POST' }) } catch { /* Local sign-out still removes this browser's token. */ }
     clearAccessToken()
+    setActiveOrganizationId('')
     try { window.sessionStorage.removeItem('ares-api-token') } catch { /* Storage may be unavailable in embedded contexts. */ }
+    try { window.sessionStorage.removeItem('ares-organization-id') } catch { /* Storage may be unavailable in embedded contexts. */ }
     setAuth(null)
     setNotice('')
     setAssessment(null)
@@ -516,10 +555,29 @@ function App() {
     setHomeData({ disruptions: [], shipments: [], inventory: [], riskAlerts: [] })
     setRiskData({ assessments: [], alerts: [], disruptions: [], outcomes: [], plans: [], policy: null, calibration: null, predictive: null, shipments: [] })
     setDemandData(null)
+    setResilienceData(null)
     setMapData(null)
     setDigitalTwinData(null)
     setLastUpdated(null)
     setRefreshState('connecting')
+  }
+
+  function switchOrganization(organizationId) {
+    const organization = auth?.organizations?.find((item) => item.id === organizationId)
+    if (!organization || organizationId === auth.active_organization_id) return
+    setActiveOrganizationId(organizationId)
+    try { window.sessionStorage.setItem('ares-organization-id', organizationId) } catch { /* Storage may be unavailable in embedded contexts. */ }
+    setAuth((currentAuth) => ({ ...currentAuth, active_organization_id: organizationId }))
+    setOverview(null)
+    setRecords([])
+    setHomeData({ disruptions: [], shipments: [], inventory: [], riskAlerts: [] })
+    setRiskData({ assessments: [], alerts: [], disruptions: [], outcomes: [], plans: [], policy: null, calibration: null, predictive: null, shipments: [] })
+    setDemandData(null)
+    setResilienceData(null)
+    setMapData(null)
+    setDigitalTwinData(null)
+    setLastUpdated(null)
+    try { window.sessionStorage.removeItem(`ares-digital-twin-sequence:${organizationId}`) } catch { /* Storage may be unavailable in embedded contexts. */ }
   }
 
   const current = SECTIONS[section] || SECTIONS.overview
@@ -597,7 +655,13 @@ function App() {
           <span className="brand-mark"><img src="/brand/ares-app-icon.svg" alt="" aria-hidden="true" /></span>
           <span className="brand-copy"><strong>ARES</strong><small>SUPPLY CHAIN INTELLIGENCE</small></span>
         </a>
-        <div className="workspace-pill"><span className="workspace-dot" /> <span>DEMO NETWORK</span><span className="workspace-chevron">⌄</span></div>
+        <label className="workspace-pill">
+          <span className="workspace-dot" />
+          <select aria-label="Active ARES organization" value={auth.active_organization_id || ''} onChange={(event) => switchOrganization(event.target.value)}>
+            {(auth.organizations || []).map((organization) => <option value={organization.id} key={organization.id}>{organization.name}{organization.is_demo ? ' · synthetic demo' : ''}</option>)}
+          </select>
+          {auth.organizations?.find((organization) => organization.id === auth.active_organization_id)?.is_demo && <span className="synthetic-data-badge">SYNTHETIC</span>}
+        </label>
         <nav className="navigation" aria-label="Main navigation">
           <button
             aria-current={section === 'overview' ? 'page' : undefined}
@@ -691,6 +755,8 @@ function App() {
               ? <Suspense fallback={<LoadingState />}><NetworkMapPage data={mapData} loading={loading} onNavigate={navigate} /></Suspense>
               : section === 'intelligence-center'
                 ? <Suspense fallback={<LoadingState />}><IntelligenceCenterPage /></Suspense>
+              : section === 'resilience-score'
+                ? <ResilienceScorePage report={resilienceData} loading={loading} onRecord={recordResilienceScore} saving={busyId === 'resilience-score'} />
               : section === 'digital-twin'
                 ? <Suspense fallback={<LoadingState />}><DigitalTwinPage data={digitalTwinData} loading={loading} liveUpdates={liveUpdates} /></Suspense>
             : <section className="panel records-panel">

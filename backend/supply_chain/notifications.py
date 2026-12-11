@@ -5,14 +5,14 @@ import os
 from datetime import timedelta
 
 from django.conf import settings
-from django.contrib.auth import get_user_model
 from django.core.mail import send_mail
 from django.core.validators import validate_email
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from .models import NotificationDelivery
+from .models import NotificationDelivery, OrganizationMembership
+from .tenant_context import current_organization_id, default_organization_id
 
 
 MAX_DELIVERY_ATTEMPTS = 5
@@ -45,13 +45,16 @@ def _is_valid_email(email):
 
 
 def _approver_recipients():
-    User = get_user_model()
+    organization_id = current_organization_id() or default_organization_id()
+    if not organization_id:
+        return set()
     return {
         email.strip().casefold()
-        for email in User.objects.filter(is_active=True)
-        .filter(Q(is_staff=True) | Q(groups__name="ares_approvers"))
-        .exclude(email="")
-        .values_list("email", flat=True)
+        for email in OrganizationMembership.objects.filter(
+            organization_id=organization_id, active=True, user__is_active=True,
+        ).filter(Q(role__in=("organization_admin", "risk_analyst")) | Q(user__is_staff=True) | Q(user__groups__name="ares_approvers"))
+        .exclude(user__email="")
+        .values_list("user__email", flat=True)
         .distinct()
         if _is_valid_email(email.strip())
     }

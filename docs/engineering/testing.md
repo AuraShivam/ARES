@@ -17,7 +17,7 @@ python manage.py test supply_chain.tests
 
 Django creates and removes an isolated PostgreSQL test database. The configured database role needs permission to create databases. The feed tests mock upstream responses, and notification tests mock the mail provider; the suite does not send real email or call GDACS.
 
-The backend suite covers token login/expiry/logout, authentication and approver permissions, response-plan transitions, inventory validation, risk outcome auditing, notification recipient privacy and dispatch, action dry-run idempotency, safe API errors, GDACS sync retry/idempotency, and digital-twin relationships and simulation boundaries. Agent tests use fake providers and cover disabled-provider status, secret non-disclosure, read-only tool registration and role allowlists, idempotent execution, bounded specialist coordination, durable queueing, payload cleanup, retry and stale-worker recovery, cancellation, and procurement dependency ordering. They do not call a live AI provider.
+The backend suite covers token login/expiry/logout, authentication and approver permissions, response-plan transitions, inventory validation, risk outcome auditing, notification recipient privacy and dispatch, action dry-run idempotency, safe API errors, GDACS sync retry/idempotency, and digital-twin relationships and simulation boundaries. Agent tests use fake providers and cover disabled-provider status, secret non-disclosure, read-only tool registration and role allowlists, idempotent execution, bounded specialist coordination, the separate evidence-evaluator revision gate, opt-in GDACS workflow queueing, durable queueing, payload cleanup, retry and stale-worker recovery, cancellation, and procurement dependency ordering. They do not call a live AI provider.
 
 `backend/supply_chain/tests/test_websocket.py` adds authenticated socket coverage for origin validation, inactive/invalid/expired credentials, active-session expiry, multiple clients, ordered and duplicate invalidation events, reconnects, disconnect cleanup, and transaction commit ordering. Tests use an in-memory Channels layer; deployment-specific Redis behavior is exercised by the Compose smoke run in CI.
 
@@ -41,6 +41,10 @@ ARES_E2E_USERNAME=your-demo-user ARES_E2E_PASSWORD='your-local-demo-password' pn
 ```
 
 Set `ARES_E2E_BASE_URL` to a different local address if the dashboard is not at `http://127.0.0.1:8080`. The browser journey covers sign-in, overview loading, opening the world map, and opening the supply-chain twin. It uses the configured local demo account; credentials are not stored in the test or repository.
+
+## Latest local verification
+
+The latest implementation pass applied migrations `0001–0027` to a fresh temporary UTF-8 PostgreSQL cluster and passed all 104 backend tests. Django's system check and migration consistency check passed. Frontend unit tests passed (4/4), the production build passed, and the Chromium browser journey passed against a temporary Daphne API and Vite production preview backed by the disposable PostgreSQL database. The full Docker Compose image/start workflow was not run locally because the Docker daemon was unavailable. No existing ARES database or Docker volume was used.
 
 ## Environment-dependent checks
 
