@@ -34,6 +34,13 @@ def default_organization_id():
     return Organization.objects.filter(is_default=True, active=True).values_list("id", flat=True).first()
 
 
+def active_organization_ids():
+    """Return IDs for active organizations so background workers can scope work."""
+    from .models import Organization
+
+    return Organization.objects.filter(active=True).order_by("id").values_list("id", flat=True)
+
+
 def effective_organization_id():
     return current_organization_id() or default_organization_id()
 
